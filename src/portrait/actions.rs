@@ -296,12 +296,17 @@ fn cat(i: usize, x: f32, y: f32, p: Pose) -> (f32, f32) {
     match i {
         0 => {
             let paw = w(126., 270., 83., 111.);
+            // Acknowledging a panel click keeps the paws planted while the
+            // head nods. The raised paw follows a tap in a wider arc.
+            let head = w(268., 153., 230., 180.);
+            rotate(&mut dx, &mut dy, x - 262., y - 275., p.tilt * head);
+            dy -= p.nod * head * 21.;
             rotate(
                 &mut dx,
                 &mut dy,
                 x - 181.,
                 y - 335.,
-                paw * 0.14 * wave(0.68),
+                paw * (0.14 * wave(0.68) + p.wink * 0.21),
             );
             dx += w(425., 326., 85., 130.) * 9. * wave(0.49);
             for (cx, cy, shut) in [
@@ -309,7 +314,10 @@ fn cat(i: usize, x: f32, y: f32, p: Pose) -> (f32, f32) {
                 (322., 176., 1. - p.open),
             ] {
                 let lid = w(cx, cy, 72., 85.);
-                dy += (cy + 6. - y) * lid * shut;
+                // Close along a smiling arc. Leave a thin eyelid instead of
+                // folding the two edges of the eye onto one scanline.
+                let arc = 10. * ((x - cx) / 36.).powi(2) - 2.;
+                dy += (cy + arc - y) * (lid * 1.09).min(0.93) * shut;
                 dx += lid * p.eye_x * 3.;
             }
         }

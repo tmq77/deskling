@@ -177,6 +177,7 @@ pub struct Pose {
     pub swing: f32,
     pub tilt: f32,
     pub wink: f32,
+    pub tap: f32,
     pub time: f32,
 }
 #[derive(Default)]

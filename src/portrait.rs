@@ -164,6 +164,7 @@ impl Portrait {
             let (dx, dy) = rig.face(u, v);
             let (_, center) = rig.face(0.5, v);
             let (gx, gy) = eye_deform(x, y, p);
+            let y = y - chin_lift(x, y);
             (
                 430. + head_x + (x - 319. + gx) * 0.544 + dx * 0.57 - (y - 475.) * 0.544 * p.tilt,
                 14. + head_y
@@ -175,6 +176,14 @@ impl Portrait {
         });
         frame.finish()
     }
+}
+
+// Round just the tip of the jaw in local coordinates, before head rotation.
+// At the edge of the chin both the displacement and its slope reach zero.
+fn chin_lift(x: f32, y: f32) -> f32 {
+    let depth = ((y - 479.) / 62.).clamp(0., 1.);
+    let tip = (1. - (x - 319.).abs() / 54.).max(0.);
+    13. * tip * tip * depth * depth * (3. - 2. * depth)
 }
 
 fn eye_deform(x: f32, y: f32, p: Pose) -> (f32, f32) {
@@ -471,6 +480,19 @@ mod tests {
                     },
                 );
             }
+        }
+    }
+    #[test]
+    fn jaw_rounding_leaves_lips_and_cheeks_in_place() {
+        assert_eq!(chin_lift(319., 478.), 0.);
+        assert_eq!(chin_lift(258., 525.), 0.);
+        assert_eq!(chin_lift(380., 525.), 0.);
+        assert!(chin_lift(319., 545.) > chin_lift(331., 539.));
+        for x in 0..54 {
+            assert_eq!(
+                chin_lift(319. - x as f32, 533.),
+                chin_lift(319. + x as f32, 533.)
+            );
         }
     }
     #[test]

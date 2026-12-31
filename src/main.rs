@@ -3,6 +3,8 @@
 mod app;
 mod clean;
 mod drag;
+mod effects;
+mod flyout;
 mod gpu;
 mod host;
 mod idle;
@@ -13,6 +15,7 @@ mod panel;
 mod portrait;
 mod sensors;
 mod state;
+mod status;
 
 #[cfg(test)]
 fn test_image(img: &tiny_skia::Pixmap, name: &str) {

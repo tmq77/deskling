@@ -18,6 +18,7 @@ pub struct Gpu {
     pub usage: Option<f32>,
     /// Dedicated bytes only. Shared system memory is never counted as VRAM.
     pub used: Option<u64>,
+    /// DXGI dedicated video memory, in bytes, even if PDH is unavailable.
     pub capacity: Option<u64>,
 }
 
@@ -96,11 +97,26 @@ impl GpuSampler {
                 unsafe { PdhCollectQueryData(query.query) };
             }
         }
-        // A display mirror can duplicate a physical card's name and capacity
-        // without exposing either counter. Never borrow another card's reading.
-        cards.retain(|g| g.used.is_some() || g.usage.is_some());
-        cards
+        visible_cards(cards)
     }
+}
+
+fn visible_cards(cards: Vec<Gpu>) -> Vec<Gpu> {
+    // Keep each measured LUID, even for identical cards. A display mirror may
+    // also repeat the same DXGI description without exposing any counters.
+    // Show capacity alone once when no matching card has live measurements.
+    let measured = |g: &Gpu| g.used.is_some() || g.usage.is_some();
+    let mut rows = Vec::with_capacity(cards.len());
+    for card in cards {
+        let same = |g: &Gpu| g.name == card.name && g.capacity == card.capacity;
+        if measured(&card) {
+            rows.retain(|g| measured(g) || !same(g));
+        } else if card.capacity.is_none() || rows.iter().any(same) {
+            continue;
+        }
+        rows.push(card);
+    }
+    rows
 }
 
 // PDH instances: [pid_N_]luid_0xHHHHHHHH_0xLLLLLLLL_phys_N[_eng_N_engtype_...]
@@ -291,6 +307,26 @@ mod tests {
             name: "Same name".into(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn capacity_survives_missing_counters_without_duplicating_mirrors() {
+        let mut cards = cards();
+        cards[0].capacity = Some(8 << 30);
+        cards[1].capacity = Some(8 << 30);
+        let rows = visible_cards(cards.clone().into());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].capacity, Some(8 << 30));
+        assert_eq!(rows[0].used, None);
+        cards[1].used = Some(0);
+        cards[2].capacity = Some(4 << 30);
+        let rows = visible_cards(cards.clone().into());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, cards[1].id);
+        assert_eq!(rows[0].used, Some(0));
+        assert_eq!(rows[1].capacity, Some(4 << 30));
+        cards[0].usage = Some(25.);
+        assert_eq!(visible_cards(cards.into()).len(), 3);
     }
 
     #[test]

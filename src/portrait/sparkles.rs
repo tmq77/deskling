@@ -3,6 +3,9 @@ use std::f32::consts::TAU;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 pub(super) fn draw(img: &mut Pixmap, who: Character, p: Pose) {
+    if p.tap > 0. && p.tap < 1. {
+        hearts(img, p.tap);
+    }
     let amount = p.drag.dizzy;
     if amount <= 0. {
         return;
@@ -43,6 +46,39 @@ pub(super) fn draw(img: &mut Pixmap, who: Character, p: Pose) {
             let tr = Transform::from_row(u, v, -v, u, x, y - lift * radius);
             paint.set_color_rgba8(r, g, b, alpha);
             img.fill_path(&star, &paint, FillRule::Winding, tr, None);
+        }
+    }
+}
+
+fn hearts(img: &mut Pixmap, t: f32) {
+    let side = img.width() as f32;
+    let mut path = PathBuilder::new();
+    path.move_to(0., 1.);
+    path.cubic_to(-1.88, -0.32, -0.72, -1.48, 0., -0.6);
+    path.cubic_to(0.72, -1.48, 1.88, -0.32, 0., 1.);
+    path.close();
+    let heart = path.finish().unwrap();
+    let mut paint = Paint::default();
+    for (offset, x, r) in [(0., 0.80, 0.055), (0.18, 0.9, 0.034)] {
+        let k = ((t - offset) / (1. - offset)).clamp(0., 1.);
+        if k <= 0. {
+            continue;
+        }
+        let f = (k * std::f32::consts::PI).sin().max(0.);
+        let size = side * r * f.sqrt();
+        let (s, c) = (0.23 * (k * 5.).sin()).sin_cos();
+        let px = side * (x + 0.028 * (k * 6.).sin());
+        let py = side * (0.27 - 0.215 * k);
+        for (scale, [red, g, b]) in [(1.1, [255, 255, 255]), (0.9, [250, 91, 141])] {
+            let (a, bx) = (size * scale * c, size * scale * s);
+            paint.set_color_rgba8(red, g, b, (f * 510.).min(255.) as u8);
+            img.fill_path(
+                &heart,
+                &paint,
+                FillRule::Winding,
+                Transform::from_row(a, bx, -bx, a, px, py),
+                None,
+            );
         }
     }
 }

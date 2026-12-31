@@ -25,7 +25,9 @@ pub struct Sample {
     pub gpus: Vec<Gpu>,
     pub cpu: f32,
     pub memory: f32,
+    /// Physical RAM in use, in bytes.
     pub used: u64,
+    /// Physical RAM visible to Windows, in bytes.
     pub total: u64,
     // Bytes per second. The corresponding flag must be true for a rate to be valid.
     pub read: f64,
@@ -36,6 +38,17 @@ pub struct Sample {
     pub network_ok: bool,
     pub top_cpu: Vec<(String, f32)>,
     pub top_memory: Vec<(String, u64)>,
+}
+
+impl Sample {
+    /// Available physical bytes from this sample. On Windows sysinfo computes
+    /// used memory as ullTotalPhys - ullAvailPhys from GlobalMemoryStatusEx.
+    pub fn available(&self) -> Option<u64> {
+        if self.total == 0 {
+            return None;
+        }
+        self.total.checked_sub(self.used)
+    }
 }
 
 pub fn start() -> Receiver<Sample> {
@@ -303,6 +316,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn available_ram_distinguishes_full_memory_from_invalid_samples() {
+        let mut s = Sample::default();
+        assert_eq!(s.available(), None);
+        s.total = 64 << 30;
+        s.used = 17 << 30;
+        assert_eq!(s.available(), Some(47 << 30));
+        s.used = s.total;
+        assert_eq!(s.available(), Some(0));
+        s.used += 1;
+        assert_eq!(s.available(), None);
+    }
+
+    #[test]
     fn one_busy_core_on_eight_cores_is_twelve_and_a_half_percent() {
         assert_eq!(process_percent(1_000, 80_000_000), 12.5);
         assert_eq!(process_percent(8_001, 80_000_000), 100.0);
@@ -334,8 +360,9 @@ mod tests {
         assert!((0.0..=100.0).contains(&sample.cpu));
         assert!((0.0..=100.0).contains(&sample.memory));
         assert!(sample.total > 0 && sample.used <= sample.total);
+        assert_eq!(sample.available().unwrap() + sample.used, sample.total);
         for gpu in &sample.gpus {
-            assert!(gpu.usage.is_some() || gpu.used.is_some());
+            assert!(gpu.usage.is_some() || gpu.used.is_some() || gpu.capacity.is_some());
             assert!(gpu.usage.is_none_or(|v| (0.0..=100.0).contains(&v)));
             assert_ne!(gpu.capacity, Some(0));
         }

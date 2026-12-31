@@ -91,7 +91,6 @@ pub struct Monitor {
     pub metric: usize,
     pub state: Load,
     pub temperatures: Vec<Temperature>,
-    pub temperature_page: Option<usize>,
     pub adapter: Option<u64>,
     pub discontinued: bool,
     streak: [u8; 4],
@@ -160,18 +159,6 @@ impl Monitor {
                     || !s.gpus.iter().any(|g| g.name == r.name)
             });
         }
-        if self.temperatures.is_empty() {
-            self.temperature_page = None
-        } else if let Some(page) = self.temperature_page.as_mut() {
-            *page = (*page).min((self.temperatures.len() - 1) / 3);
-        }
-    }
-    pub fn hottest(&self, kind: Kind) -> Option<f32> {
-        self.temperatures
-            .iter()
-            .filter(|r| r.kind == kind && (kind != Kind::Gpu || r.gpu_id == self.adapter))
-            .map(|r| r.celsius)
-            .reduce(f32::max)
     }
     pub fn status(&self) -> &'static str {
         if self.discontinued {
@@ -383,7 +370,7 @@ mod tests {
         assert_eq!(m.state, Load::Low);
     }
     #[test]
-    fn temperature_and_history_follow_adapter_across_reordering_and_removal() {
+    fn temperatures_keep_both_cards_while_history_follows_the_selected_adapter() {
         let mut m = Monitor::default();
         m.feed(dual_gpu(24.));
         let reading = |id, name: &str, celsius| Temperature {
@@ -398,22 +385,22 @@ mod tests {
             reading(9, "B", 62.),
         ]);
         assert_eq!(m.temperatures.len(), 2);
-        assert_eq!(m.hottest(Kind::Gpu), Some(62.));
-        assert_eq!(m.hottest(Kind::Cpu), None);
+        assert_eq!(m.temperatures[0].gpu_id, Some(7));
+        assert_eq!(m.temperatures[1].gpu_id, Some(9));
         m.next_adapter();
         let mut next = dual_gpu(8.);
         next.gpus.reverse();
         m.feed(next.clone());
-        assert_eq!(m.hottest(Kind::Gpu), Some(40.));
+        assert_eq!(m.temperatures.len(), 2);
+        assert_eq!(m.temperatures[0].celsius, 40.);
+        assert_eq!(m.temperatures[1].celsius, 62.);
         assert_eq!(m.gpu(&m.data[0]).unwrap().usage, Some(24.));
         assert_eq!(m.gpu(&m.data[1]).unwrap().usage, Some(8.));
         next.gpus.pop();
         m.feed(next);
         assert_eq!(m.adapter, Some(9));
-        m.temperature_page = Some(0);
         m.set_temperatures(Vec::new());
-        assert_eq!(m.hottest(Kind::Gpu), None);
-        assert_eq!(m.temperature_page, None);
+        assert!(m.temperatures.is_empty());
     }
     #[test]
     fn load_needs_sustained_pressure_and_recovers_below_lower_threshold() {

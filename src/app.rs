@@ -1,5 +1,7 @@
 use crate::{
     drag::{Reaction, Response},
+    effects::Effects,
+    flyout::Flyout,
     host::{self, Event, Host},
     idle::{Act, Idle},
     metrics,
@@ -9,6 +11,7 @@ use crate::{
     portrait::{Character, Portrait, Scene},
     sensors,
     state::{Load, Model, SIZES, Settings, Tab},
+    status::{self, StatusBar},
 };
 use std::{
     sync::mpsc::{Receiver, TryRecvError},
@@ -152,6 +155,7 @@ struct App {
     motion: Motion,
     model: Model,
     panel: Panel,
+    status: StatusBar,
     feed: Receiver<metrics::Sample>,
     sensors: Receiver<Vec<sensors::Temperature>>,
     sensor_time: f32,
@@ -162,6 +166,9 @@ struct App {
     last_frame: f32,
     last_move: f32,
     success_until: f32,
+    greeting_until: f32,
+    tap_until: f32,
+    nod_until: f32,
     cursor: Point,
     pickup: Pickup,
     visible: bool,
@@ -169,6 +176,8 @@ struct App {
     move_panel: bool,
     refresh_pet: bool,
     panel_img: Option<Pixmap>,
+    flyout: Flyout,
+    effects: Effects,
     dpi: f32,
     last_scene: Scene,
 }
@@ -176,10 +185,24 @@ struct App {
 fn home([_, _, r, b]: [i32; 4], size: i32) -> Point {
     (r - size / 2 - 22, b - 4)
 }
-fn fit((x, y): Point, [l, t, r, b]: [i32; 4], size: i32) -> Point {
+// The anchor is the bottom of the whole pet, including the strip. Reserve
+// its space even with the panel open so the face stays under the cursor.
+fn pet_size(size: u32, scale: f32, [l, t, r, b]: [i32; 4]) -> (i32, i32) {
+    let scale = scale
+        .min((r - l) as f32 / SIZES[0] as f32)
+        .min((b - t) as f32 / (SIZES[0] as f32 + status::HEIGHT));
+    let strip = (scale * status::HEIGHT).round().max(1.) as i32;
+    let side = ((size as f32 * scale).round() as i32)
+        .min(r - l)
+        .min(b - t - strip)
+        .clamp(1, 860);
+    (side, strip)
+}
+
+fn fit((x, y): Point, [l, t, r, b]: [i32; 4], size: i32, strip: i32) -> Point {
     (
         x.clamp(l + size / 2, (r - size + size / 2).max(l + size / 2)),
-        y.clamp(t + size, b.max(t + size)),
+        y.clamp(t + size + strip, b.max(t + size + strip)),
     )
 }
 
@@ -212,6 +235,7 @@ impl App {
             model,
             motion: Motion::default(),
             panel: Panel::default(),
+            status: StatusBar::default(),
             feed: metrics::start(),
             sensors: sensors::start(),
             sensor_time: 0.,
@@ -222,6 +246,9 @@ impl App {
             last_frame: -1.,
             last_move: 0.,
             success_until: 0.,
+            greeting_until: 0.,
+            tap_until: 0.,
+            nod_until: 0.,
             cursor: (0, 0),
             pickup: Pickup::default(),
             visible: false,
@@ -229,6 +256,8 @@ impl App {
             move_panel: true,
             refresh_pet: true,
             panel_img: None,
+            flyout: Flyout::default(),
+            effects: Effects::default(),
             dpi: 0.,
             last_scene: Scene::Normal,
         })
@@ -236,15 +265,18 @@ impl App {
     fn save(&mut self) {
         self.model.save_failed = self.model.settings.save().is_err()
     }
-    fn toggle(&mut self, host: &mut Host) {
+    fn toggle(&mut self, t: f32) {
+        self.flyout
+            .reverse(t, self.visible, self.model.settings.quiet);
         self.visible = !self.visible;
+        self.refresh_pet = true;
+        self.move_panel = true;
         if self.visible {
             self.dirty = true
         } else {
-            host.hide_panel();
+            self.panel.reset();
             self.model.moves = false;
             self.model.playing = None;
-            self.panel_img = None
         }
     }
     fn act(&mut self, host: &mut Host, action: Action, t: f32) {
@@ -253,17 +285,22 @@ impl App {
         let clean = &mut self.model.clean;
         match action {
             Action::Tab(tab) => {
+                if tab != self.model.tab {
+                    self.panel.slide(self.model.tab, t)
+                }
                 self.model.tab = tab;
                 self.model.moves = false;
                 self.model.playing = None;
             }
-            Action::Close => self.toggle(host),
+            Action::Close => self.toggle(t),
             Action::Metric(i) => {
-                self.model.monitor.temperature_page = None;
+                self.nod_until = t + 0.52;
                 self.model.monitor.metric = i;
             }
-            Action::Temperatures(page) => self.model.monitor.temperature_page = page,
-            Action::NextGpu => self.model.monitor.next_adapter(),
+            Action::NextGpu => {
+                self.nod_until = t + 0.52;
+                self.model.monitor.next_adapter()
+            }
             Action::ShowMoves(show) => {
                 self.model.moves = show;
                 self.model.playing = None;
@@ -271,24 +308,29 @@ impl App {
             Action::Play(scene) => {
                 self.pickup.tidy_until = 0.;
                 self.model.playing = Some(scene);
-                self.preview_until = t + 5.;
+                self.preview_until = t + panel::PREVIEW_SECONDS;
             }
             Action::Character(who) => {
                 self.model.playing = None;
                 self.pickup = Pickup::default();
-                self.transition = Transition::default();
                 s.who = who;
+                self.effects.welcome(t);
+                self.tap_until = 0.;
+                self.greeting_until = t + 1.65;
                 self.refresh_pet = true;
                 self.save();
-                self.success_until = t + 1.4;
             }
             Action::Size(i) => {
+                self.effects.clear();
                 s.size = i;
                 self.refresh_pet = true;
                 self.save();
             }
             Action::Quiet => {
                 s.quiet = !s.quiet;
+                self.tap_until = 0.;
+                self.greeting_until = 0.;
+                self.nod_until = 0.;
                 self.refresh_pet = true;
                 self.save();
             }
@@ -349,6 +391,9 @@ impl App {
         for event in events {
             match event {
                 Event::Down(x, y) => {
+                    self.effects.press(t, (x, y));
+                    self.tap_until = 0.;
+                    self.greeting_until = 0.;
                     self.pickup.start(
                         t,
                         (x, y),
@@ -358,10 +403,14 @@ impl App {
                 }
                 Event::Drag(x, y) => {
                     if let Some(p) = self.pickup.track(t, (x, y), scale) {
+                        self.effects.drag();
                         self.model.settings.anchor = Some(p);
                     }
                 }
                 Event::Up(..) | Event::LostCapture => {
+                    if matches!(event, Event::LostCapture) {
+                        self.effects.clear();
+                    }
                     if let Event::Up(x, y) = event
                         && let Some(p) = self.pickup.track(t, (x, y), scale)
                     {
@@ -369,22 +418,51 @@ impl App {
                     }
                     match self.pickup.finish(t) {
                         Some(true) => {
+                            if matches!(event, Event::Up(..)) {
+                                self.effects.land(t);
+                            }
                             self.dirty |= self.model.playing.take().is_some();
                             self.refresh_pet = true;
                             self.move_panel = true;
                         }
                         Some(false) if matches!(event, Event::Up(..)) => {
-                            self.toggle(host);
-                            self.motion.blink(t);
+                            self.toggle(t);
+                            if self.model.settings.quiet {
+                                self.motion.blink(t)
+                            } else {
+                                self.tap_until = t + 0.86;
+                            }
+                            self.refresh_pet = true;
                         }
                         _ => {}
                     }
                 }
+                Event::PanelMove(x, y) => {
+                    if self.visible {
+                        let (x, y) = self.panel.content_point(self.flyout.input(x, y));
+                        self.dirty |= self.panel.point(x, y, t);
+                        host.panel_cursor(self.panel.pointed());
+                    }
+                }
+                Event::PanelDown(x, y) => {
+                    if self.visible {
+                        let (x, y) = self.panel.content_point(self.flyout.input(x, y));
+                        self.panel.down(x, y, t);
+                        self.dirty = true;
+                    }
+                }
+                Event::PanelLeave | Event::PanelCancel => {
+                    self.panel.leave(matches!(event, Event::PanelCancel));
+                    host.panel_cursor(false);
+                    self.dirty = true;
+                }
                 Event::Panel(x, y) => {
-                    if self.visible
-                        && let Some(act) = self.panel.click(x, y)
-                    {
-                        self.act(host, act, t)
+                    if self.visible {
+                        let (x, y) = self.panel.content_point(self.flyout.input(x, y));
+                        self.dirty = true;
+                        if let Some(act) = self.panel.up(x, y, t) {
+                            self.act(host, act, t)
+                        }
                     }
                 }
                 Event::Wheel(d) => {
@@ -395,8 +473,12 @@ impl App {
                         self.act(host, Action::Page(-d), t)
                     }
                 }
-                Event::Toggle => self.toggle(host),
+                Event::Toggle => self.toggle(t),
+                Event::ShowPanel if !self.visible => self.toggle(t),
+                Event::DismissPanel if self.visible => self.toggle(t),
+                Event::ShowPanel | Event::DismissPanel => {}
                 Event::Home => {
+                    self.effects.clear();
                     let size = (SIZES[self.model.settings.size] as f32 * scale) as i32;
                     self.model.settings.anchor = Some(home(host.work_area(0, 0), size));
                     self.refresh_pet = true;
@@ -463,6 +545,8 @@ impl App {
             Scene::Happy
         } else if self.model.settings.quiet {
             Scene::Normal
+        } else if t < self.greeting_until {
+            Scene::Idle(Act::Wake)
         } else {
             activity(self.model.monitor.state, act, self.idle.seconds())
         }
@@ -502,11 +586,8 @@ impl App {
         }
         let anchor = self.model.settings.anchor.unwrap();
         let area = host.work_area(anchor.0, anchor.1.saturating_sub(1));
-        let side = ((SIZES[self.model.settings.size] as f32 * scale).round() as i32)
-            .min(area[2] - area[0])
-            .min(area[3] - area[1])
-            .clamp(80, 860);
-        let (x, y) = fit(anchor, area, side);
+        let (side, strip) = pet_size(SIZES[self.model.settings.size], scale, area);
+        let (x, y) = fit(anchor, area, side, strip);
         self.model.settings.anchor = Some((x, y));
         if before != Some((x, y)) || anchor != (x, y) {
             self.refresh_pet = true;
@@ -518,8 +599,9 @@ impl App {
         let normal = self.scene(t);
         let (scene, response) = self.pickup.scene(t, normal, &self.model);
         let who = self.model.settings.who;
-        let tracking = !self.model.settings.quiet && t - self.last_move < 0.75;
-        let pose = self.pose((x, y), t, side, scene, response);
+        let tracking = !self.model.settings.quiet
+            && (t - self.last_move < 0.75 || t < self.tap_until.max(self.nod_until));
+        let pose = self.pose((x, y - strip), t, side, scene, response);
         let interval = if response.active()
             || self.transition.active(t)
             || tracking
@@ -548,15 +630,26 @@ impl App {
                 );
             let changed = scene != self.last_scene && !same_rig;
             let frame = self.transition.frame(image, t, changed);
-            host.pet(x - side / 2, y - side, frame);
+            let footer = (!self.visible).then(|| {
+                self.status.render(
+                    &self.fonts,
+                    &self.model.monitor,
+                    side as u32,
+                    strip as u32,
+                    who,
+                )
+            });
+            host.pet(x - side / 2, y - side - strip, frame, footer);
             self.refresh_pet = false;
             self.last_frame = t;
             self.last_scene = scene;
         }
         if self.visible {
+            let preview = self.model.playing.map_or(0., |_| self.preview_until - t);
+            self.dirty |= self.panel.tick(t, preview);
             let panel_scale = scale
                 .min((area[2] - area[0]) as f32 / panel::W)
-                .min((area[3] - area[1]) as f32 / panel::H)
+                .min((area[3] - area[1]) as f32 / panel::height(&self.model))
                 .max(0.5);
             if self.dirty {
                 self.panel_img = Some(self.panel.paint(
@@ -565,18 +658,37 @@ impl App {
                     &self.model,
                     panel_scale,
                 ));
+                host.panel_cursor(self.panel.pointed());
                 self.dirty = false;
                 self.move_panel = true;
             }
-            if self.move_panel
-                && let Some(img) = &self.panel_img
-            {
-                let (px, py) =
-                    panel_pos((x, y), area, side, img.width() as i32, img.height() as i32);
-                host.panel(px, py, img);
-                self.move_panel = false;
-            }
         }
+        let k = self
+            .flyout
+            .progress(t, self.visible, self.model.settings.quiet);
+        if !self.visible && k == 0. {
+            if self.panel_img.take().is_some() {
+                host.hide_panel();
+            }
+        } else if self.move_panel
+            && let Some(img) = &self.panel_img
+        {
+            let (px, py) = panel_pos((x, y), area, side, img.width() as i32, img.height() as i32);
+            if let Some((dx, dy, frame, opacity)) = self.flyout.frame(img, k, px < x) {
+                host.panel(px + dx, py + dy, &frame, opacity);
+            } else {
+                host.panel(px, py, img, 255);
+            }
+            self.move_panel = k < 1. || !self.visible;
+        }
+        host.effects(self.effects.frame(
+            t,
+            (x, y - strip),
+            side,
+            scale,
+            &self.model.settings,
+            response.force,
+        ));
     }
 
     fn pose(&mut self, (x, y): Point, t: f32, size: i32, scene: Scene, drag: Response) -> Pose {
@@ -592,6 +704,21 @@ impl App {
             )
         };
         let mut p = self.motion.tick(t, target, drag);
+        if !self.model.settings.quiet && !drag.active() && self.model.playing.is_none() {
+            let pulse = |end: f32, duration: f32| {
+                (std::f32::consts::PI * ((end - t) / duration).clamp(0., 1.))
+                    .sin()
+                    .powi(2)
+            };
+            let tap = pulse(self.tap_until, 0.86);
+            p.tap = (1. - (self.tap_until - t) / 0.86).clamp(0., 1.);
+            let nod = pulse(self.nod_until, 0.52);
+            p.nod -= 0.45 * nod;
+            p.tilt += 0.093 * tap;
+            p.wink = (tap * 1.5).min(1.);
+            p.breath += 0.52 * tap;
+            p.nod += 0.21 * tap;
+        }
         if let Scene::Idle(act) = scene {
             let phase = self.idle.phase();
             let pulse = (std::f32::consts::PI * phase).sin().powi(2);
@@ -684,6 +811,63 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn status_strip_fits_below_both_characters_at_all_sizes() {
+        let fonts = Fonts::load().unwrap();
+        let mut art = Portrait::load();
+        let mut bar = StatusBar::default();
+        let mut m = Model::default();
+        m.monitor.feed(metrics::Sample {
+            cpu: 16.7,
+            memory: 45.3,
+            total: 1000,
+            used: 453,
+            ..Default::default()
+        });
+        for scale in [1., 1.25, 1.5, 2.] {
+            for size in SIZES {
+                let (side, strip) = pet_size(size, scale, [0, 0, 1920, 1080]);
+                let image = bar.render(
+                    &fonts,
+                    &m.monitor,
+                    side as u32,
+                    strip as u32,
+                    Character::Xingling,
+                );
+                assert_eq!((image.width(), image.height()), (side as u32, strip as u32));
+                assert!(
+                    image
+                        .pixel(side as u32 / 2, strip as u32 / 2)
+                        .unwrap()
+                        .alpha()
+                        > 245
+                );
+                assert_eq!(image.pixel(0, strip as u32 / 2).unwrap().alpha(), 0);
+                if scale == 1.5 && std::env::var_os("DESKLING_PREVIEW_DIR").is_some() {
+                    let mut demo =
+                        Canvas::new(&fonts, 1., (side * 2) as f32, (side + strip) as f32);
+                    for (x, who) in [(0, Character::Xingling), (side, Character::Juzi)] {
+                        let pet = art.render(
+                            who,
+                            Scene::Normal,
+                            side as u32,
+                            Pose {
+                                open: 1.,
+                                ..Default::default()
+                            },
+                        );
+                        demo.image(x as f32, 0., &pet);
+                        let strip = bar.render(&fonts, &m.monitor, side as u32, strip as u32, who);
+                        demo.image(x as f32, side as f32, strip);
+                    }
+                    crate::test_image(&demo.img, &format!("status-{size}"));
+                }
+            }
+        }
+        let (side, strip) = pet_size(370, 2., [0, 0, 800, 360]);
+        assert!(side + strip <= 360);
+    }
+
+    #[test]
     fn tap_drag_capture_loss_and_landing_preserve_the_drop_point() {
         let mut pickup = Pickup::default();
         let mut model = Model::default();
@@ -748,8 +932,11 @@ mod tests {
         };
         assert_eq!(d.update((102, 201), 1.), None);
         assert_eq!(d.update((-200, 203), 1.), Some((300, 703)));
-        assert_eq!(fit((-50, 100), [-1920, 0, 0, 1080], 236), (-118, 236));
-        assert_eq!(fit((i32::MIN, i32::MAX), [0, 0, 800, 600], 200), (100, 600));
+        assert_eq!(fit((-50, 100), [-1920, 0, 0, 1080], 236, 28), (-118, 264));
+        assert_eq!(
+            fit((i32::MIN, i32::MAX), [0, 0, 800, 600], 200, 28),
+            (100, 600)
+        );
         assert_eq!(
             panel_pos((700, 600), [0, 0, 800, 600], 200, 406, 436),
             (194, 164)

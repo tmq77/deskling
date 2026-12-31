@@ -1,3 +1,6 @@
+mod monitor;
+mod pointer;
+mod shell;
 use crate::{
     metrics::Sample,
     motion::Pose,
@@ -8,8 +11,17 @@ use crate::{
 };
 use tiny_skia::Pixmap;
 
-pub const W: f32 = 406.;
-pub const H: f32 = 436.;
+pub const W: f32 = 466.;
+const H: f32 = 514.;
+
+pub fn height(m: &Model) -> f32 {
+    if m.tab == Tab::Monitor {
+        H + monitor::extra_height(m.monitor.temperatures.len())
+    } else {
+        H
+    }
+}
+pub const PREVIEW_SECONDS: f32 = 5.;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -17,7 +29,6 @@ pub enum Action {
     Close,
     Metric(usize),
     NextGpu,
-    Temperatures(Option<usize>),
     ShowMoves(bool),
     Play(Scene),
     Character(Character),
@@ -35,50 +46,85 @@ pub enum Action {
 
 #[derive(Default)]
 pub struct Panel {
+    who: Character,
+    shell: shell::Shell,
     hits: Vec<([f32; 4], Action)>,
     scale: f32,
+    pointer: pointer::Pointer,
+    tooltip: Option<(f32, f32, String, Ink)>,
+    thumbnails: Vec<(Character, Pixmap)>,
+    preview_remaining: f32,
 }
 impl Panel {
+    fn accent(&self) -> Ink {
+        match self.who {
+            Character::Xingling => 0x4356aa,
+            Character::Juzi => 0x087477,
+        }
+    }
+    fn soft(&self) -> Ink {
+        match self.who {
+            Character::Xingling => LILAC,
+            Character::Juzi => 0xdaf4ef,
+        }
+    }
+    pub fn content_point(&self, point: (i32, i32)) -> (i32, i32) {
+        shell::content_point(point, self.scale)
+    }
+    #[cfg(test)]
     pub fn click(&self, x: i32, y: i32) -> Option<Action> {
+        self.target(x, y).map(|(_, a)| a)
+    }
+    fn target(&self, x: i32, y: i32) -> Option<([f32; 4], Action)> {
         let (x, y) = (x as f32 / self.scale, y as f32 / self.scale);
         self.hits.iter().rev().find_map(|&([l, t, w, h], a)| {
-            (x >= l && x < l + w && y >= t && y < t + h).then_some(a)
+            if x < l || x >= l + w || y < t || y >= t + h {
+                return None;
+            }
+            if matches!(a, Action::Character(_) | Action::Play(_) | Action::Close) {
+                // The light and highlight paths use quadratic corners, whose
+                // points measured from the corner are (r*u², r*(1-u)²).
+                let dx = (x - l).min(l + w - x);
+                let dy = (y - t).min(t + h - y);
+                if dx.sqrt() + dy.sqrt() < pointer::corner(a).sqrt() {
+                    return None;
+                }
+            }
+            Some(([l, t, w, h], a))
         })
     }
     fn hit(&mut self, r: [f32; 4], a: Action) {
         self.hits.push((r, a))
     }
     pub fn paint(&mut self, fonts: &Fonts, art: &mut Portrait, m: &Model, scale: f32) -> Pixmap {
-        self.scale = scale;
-        self.hits.clear();
-        let mut c = Canvas::new(fonts, scale, W, H);
-        for i in (1..=8).rev() {
-            let n = i as f32;
-            c.shade(
-                [9. - n, 9. - n, W - 18. + 2. * n, H - 20. + 2. * n],
-                20. + n,
-                0x172545,
-                4,
-            );
+        if self.scale != scale || m.tab != Tab::Looks || !m.moves {
+            self.thumbnails.clear();
         }
-        c.rect([8., 6., 390., 416.], 20., 0xd0d8ee);
-        c.rect([9., 7., 388., 414.], 19., 0xfafbff);
-        c.rect([21., 19., 317., 39.], 13., 0xeff2f9);
-        for (i, (tab, label, left, width)) in [
-            (Tab::Monitor, "系统监控", 24., 105.),
-            (Tab::Clean, "开发清理", 131., 108.),
-            (Tab::Looks, "形象", 241., 94.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        if self.scale != scale {
+            self.leave(true);
+        }
+        self.scale = scale;
+        self.who = m.settings.who;
+        self.pointer.prepare(m.settings.quiet);
+        self.pointer.inspectable.clear();
+        self.hits.clear();
+        let h = height(m);
+        let mut c = Canvas::new(fonts, scale, 406., h - 78.);
+        let rail = if self.who == Character::Juzi {
+            0xffe8c3
+        } else {
+            0xdce5fb
+        };
+        self.pointer.draw_tabs(&mut c, m.tab, rail);
+        for (i, (tab, label, left, width)) in pointer::TABS.into_iter().enumerate() {
             let active = m.tab == tab;
             let area = [left, 22., width, 33.];
-            if active {
-                c.shade([left, 23., width, 33.], 10., 0x284560, 25);
-                c.rect(area, 10., WHITE);
-            }
-            let ink = if active { ACCENT } else { MUTED };
+            self.pointer.light(&mut c, area, Action::Tab(tab), scale);
+            let ink = if active || self.pointer.hot(Action::Tab(tab)) {
+                self.accent()
+            } else {
+                MUTED
+            };
             let x = left + if i == 2 { 20. } else { 13. };
             match i {
                 0 => c.stroke(
@@ -107,228 +153,67 @@ impl Panel {
                     );
                     c.stroke(&[(x + 9., 38.), (x + 15., 31.)], 2., ink)
                 }
-                _ => c.star(x + 7., 38., 9., ink),
+                _ => crate::status::emblem(&mut c, self.who, x + 7., 38., 9.),
             }
             c.text(x + 23., 38., label, 14., ink, active);
             self.hit(area, Action::Tab(tab))
         }
-        c.stroke(&[(356., 39.), (370., 39.)], 2., MUTED);
-        self.hit([342., 16., 42., 42.], Action::Close);
+        self.fold_button(&mut c);
         match m.tab {
-            Tab::Monitor => self.monitor(&mut c, &m.monitor),
+            Tab::Monitor => self.monitor(&mut c, &m.monitor, m.settings.who),
             Tab::Looks => self.looks(&mut c, art, m),
             Tab::Clean => self.cleanup(&mut c, &m.clean),
         }
-        c.img
+        self.pointer.highlight(&mut c, &self.hits);
+        self.inspect(&mut c);
+        if self.pointer.hot(Action::Close) {
+            c.shade([308., 61., 75., 24.], 12., 0x1f3151, 243);
+            c.center(345.5, 73., "收起面板", 12., WHITE, true);
+        }
+        self.shell.compose(fonts, scale, h, self.who, &c.img)
     }
-    fn monitor(&mut self, c: &mut Canvas, mon: &Monitor) {
-        let status = match mon.state {
-            Load::Memory | Load::Cpu | Load::Gpu => 0xd0852c,
-            _ => TEAL,
-        };
-        c.dot(32., 82., 4., status);
-        c.text(45., 82., mon.status(), 14., FG, true);
-        c.right(377., 82., "最近 60 秒", 12., MUTED, false);
-        let sample = mon.data.back();
-        let current = sample.and_then(|s| mon.gpu(s));
-        if !mon.temperatures.is_empty() {
-            let page = mon.temperature_page;
-            self.button(
-                c,
-                [198., 68., 89., 26.],
-                if page.is_some() {
-                    "返回详情"
-                } else {
-                    "设备温度"
-                },
-                Action::Temperatures(if page.is_some() { None } else { Some(0) }),
-                page.is_some(),
-            );
-        }
-        let rows = if current.is_some() { 6 } else { 4 };
-        let step = 216. / rows as f32;
-        let metrics = [
-            ("CPU", 0x605cda, Some(Kind::Cpu)),
-            ("内存", 0x078882, None),
-            ("磁盘读写", 0xbd6a20, Some(Kind::Disk)),
-            ("网络下载", 0x347cc6, None),
-            ("GPU", 0x9b4eae, Some(Kind::Gpu)),
-            ("专用显存", 0x347867, None),
-        ];
-        for (i, (label, color, kind)) in metrics.into_iter().take(rows).enumerate() {
-            let t = 101. + i as f32 * step;
-            let y = t + (step - 4.) * 0.5;
-            let active = mon.temperature_page.is_none() && i == mon.metric;
-            let r = [22., t, 362., step - 4.];
-            c.rect(r, 10., if active { 0xedeeff } else { WHITE });
-            if active {
-                c.rect([22., y - 9., 3., 18.], 1.5, color)
-            }
-            self.hit(r, Action::Metric(i));
-            c.text(35., y, label, 13.5, FG, true);
-            if let Some(temp) = kind.and_then(|k| mon.hottest(k)) {
-                let text = format!("{temp:.0}°C");
-                c.right(137., y, &text, 12., MUTED, true);
-                self.hit([92., t, 50., step - 4.], Action::Temperatures(Some(0)));
-            }
-            let read = |s: &Sample| match i {
-                0 => Some(s.cpu as f64),
-                1 => Some(s.memory as f64),
-                2 => s.disk_ok.then_some(s.read + s.write),
-                3 => s.network_ok.then_some(s.download),
-                4 => mon.gpu(s)?.usage.map(f64::from),
-                _ => mon.gpu(s)?.used.map(|b| b as f64),
-            };
-            let percent = matches!(i, 0 | 1 | 4);
-            let max = if percent {
-                100.
-            } else if i == 5
-                && let Some(cap) = current.and_then(|g| g.capacity)
-            {
-                cap as f64
-            } else {
-                mon.data.iter().filter_map(read).fold(1024., f64::max) * 1.12
-            };
-            let (left, end) = (148., 271.);
-            let base = y + step * 0.25;
-            c.stroke(&[(left, base), (end, base)], 0.9, LINE);
-            let mut path = Vec::new();
-            for (j, s) in mon.data.iter().enumerate() {
-                if let Some(v) = read(s) {
-                    let x = end - (mon.data.len() - j - 1) as f32 * (end - left) / 59.;
-                    let h = (v / max).clamp(0., 1.) as f32 * step * 0.50;
-                    path.push((x, base - h));
-                    c.shade([x - 1.05, base - h, 2.1, h], 0., color, 18);
-                } else {
-                    c.stroke(&path, 1.6, color);
-                    path.clear()
-                }
-            }
-            c.stroke(&path, 1.6, color);
-            if let Some(&(x, y)) = path.last() {
-                c.dot(x, y, 2.4, color)
-            }
-            let value = sample
-                .and_then(read)
-                .map(|v| match i {
-                    2 | 3 => speed(v),
-                    5 => bytes(v as u64),
-                    4 => format!("{v:.1}%"),
-                    _ => format!("{v:.0}%"),
-                })
-                .unwrap_or_else(|| "—".into());
-            c.right(
-                372.,
-                y,
-                &value,
-                if percent { 16. } else { 13. },
-                color,
-                true,
-            );
-        }
-        c.rect([22., 325., 362., 82.], 13., PALE);
-        if let Some(page) = mon.temperature_page {
-            let pages = mon.temperatures.len().div_ceil(3);
-            if pages > 1 {
-                self.button(
-                    c,
-                    [309., 347., 66., 36.],
-                    &format!("{}/{} ›", page + 1, pages),
-                    Action::Temperatures(Some((page + 1) % pages)),
-                    false,
+    fn fold_button(&mut self, c: &mut Canvas) {
+        let area = [342., 17., 42., 42.];
+        let x = 363.;
+        let lift = self.pointer.lift(Action::Close);
+        let y = 38. - lift * 1.25;
+        let ink = self.accent();
+        if self.who == Character::Juzi {
+            for dir in [-1., 1.] {
+                let ear = x + dir * 12.;
+                c.stroke(
+                    &[
+                        (ear - dir * 4., y - 9.),
+                        (ear + dir * 1.5, y - 16.),
+                        (ear + dir * 3., y - 6.),
+                    ],
+                    4.,
+                    ink,
                 );
+                c.dot(ear, y - 11., 2.8, 0xffb37c);
             }
-            let right = if pages > 1 { 295. } else { 370. };
-            let temps = mon.temperatures.iter().skip(page * 3).take(3);
-            let n = temps.len();
-            for (i, r) in temps.enumerate() {
-                let label = match r.kind {
-                    Kind::Gpu => "GPU",
-                    Kind::Cpu => "CPU",
-                    Kind::Disk => "磁盘",
-                };
-                let y = 366. + (i as f32 - (n as f32 - 1.) / 2.) * 23.;
-                c.text(36., y, label, 12., MUTED, true);
-                let detail = r.name.strip_prefix(label).unwrap_or(&r.name).trim();
-                let device = c.elide(detail, right - 142., 12.);
-                c.text(78., y, &device, 12., FG, false);
-                c.right(right, y, &format!("{:.0} °C", r.celsius), 13., ACCENT, true);
-            }
-            return;
         }
-        let Some(s) = sample else {
-            c.center(203., 366., "等待首次采样…", 13., MUTED, false);
-            return;
-        };
-        if mon.metric >= 4
-            && let Some(g) = current
-        {
-            let many = s.gpus.len() > 1;
-            let name = c.elide(&g.name, if many { 232. } else { 330. }, 13.);
-            c.text(36., 347., &name, 13., FG, false);
-            if many {
-                let index = s.gpus.iter().position(|item| item.id == g.id).unwrap_or(0);
-                self.button(
-                    c,
-                    [275., 334., 99., 27.],
-                    &format!("切换 {}/{} ›", index + 1, s.gpus.len()),
-                    Action::NextGpu,
-                    false,
-                );
-            }
-            let rate = g.usage.map_or_else(|| "—".into(), |p| format!("{p:.1}%"));
-            let mut vram = g.used.map_or_else(|| "—".into(), bytes);
-            if let Some(n) = g.capacity {
-                vram.push_str(&format!(" / {}", bytes(n)))
-            }
-            c.text(36., 383., &format!("GPU  {rate}"), 13., 0x88459a, true);
-            c.right(370., 383., &format!("专用显存  {vram}"), 13., TEAL, true);
-            return;
-        }
-        if mon.metric < 2 {
-            let cpu = mon.metric == 0;
-            let title = if cpu {
-                "CPU 占用较高的进程".into()
-            } else {
-                format!("内存已用 {} / {}", bytes(s.used), bytes(s.total))
-            };
-            c.text(36., 343., &title, 12.5, MUTED, true);
-            for n in 0..2 {
-                let item = if cpu {
-                    s.top_cpu.get(n).map(|(name, v)| (name, format!("{v:.1}%")))
-                } else {
-                    s.top_memory.get(n).map(|(name, v)| (name, bytes(*v)))
-                };
-                if let Some((name, value)) = item {
-                    let y = 367. + n as f32 * 22.;
-                    let text = c.elide(name, 233., 13.);
-                    c.text(36., y, &text, 13., FG, false);
-                    c.right(370., y, &value, 13., FG, true);
-                }
-            }
-        } else {
-            let (ok, rows) = if mon.metric == 2 {
-                (s.disk_ok, [("读取", s.read), ("写入", s.write)])
-            } else {
-                (s.network_ok, [("下载", s.download), ("上传", s.upload)])
-            };
-            if !ok {
-                c.center(203., 365., "当前计数器不可用", 14., MUTED, false);
-                return;
-            }
-            for (i, (k, v)) in rows.into_iter().enumerate() {
-                let x = 42. + i as f32 * 176.;
-                c.text(x, 348., k, 13., MUTED, false);
-                c.text(x, 379., &speed(v), 19., FG, true);
-            }
-            c.rect([202., 343., 1., 45.], 0., LINE);
-        }
+        c.dot(x, y + 1.4, 17.6, 0x7385a5);
+        c.dot(x, y, 17.5, 0xe7a950);
+        c.dot(x, y, 16.4, 0xffefc2);
+        c.dot(x, y, 15., ink);
+        self.pointer.light(c, area, Action::Close, self.scale);
+        let a = y + 2. - lift * 2.3;
+        c.stroke(
+            &[(x - 6., a - 3.), (x, a + 2.5), (x + 6., a - 3.)],
+            2.5,
+            WHITE,
+        );
+        c.stroke(&[(x - 4., a - 7.), (x + 4., a - 7.)], 1.5, 0xffdf94);
+        self.hit(area, Action::Close);
     }
-
     fn looks(&mut self, c: &mut Canvas, art: &mut Portrait, m: &Model) {
+        use crate::status::emblem;
+        let (accent, soft) = (self.accent(), self.soft());
         if m.moves {
             let who = m.settings.who;
-            c.text(26., 85., &format!("{}的动作", who.name()), 15., FG, true);
+            emblem(c, who, 38., 85., 11.5);
+            c.text(57., 85., &format!("{}的动作", who.name()), 15., FG, true);
             self.button(
                 c,
                 [282., 69., 99., 31.],
@@ -336,27 +221,73 @@ impl Panel {
                 Action::ShowMoves(false),
                 false,
             );
+            if self.thumbnails.first().is_some_and(|entry| entry.0 != who) {
+                self.thumbnails.clear()
+            }
             for (i, &(scene, label)) in who.moves().iter().enumerate() {
                 let (x, y) = (23. + (i % 4) as f32 * 91., 107. + (i / 4) as f32 * 101.);
                 let area = [x, y, 86., 96.];
                 let active = m.playing == Some(scene);
-                c.rect(area, 12., if active { LILAC } else { PALE });
-                let pic = art.render(
-                    who,
-                    scene,
-                    (69. * self.scale).round() as u32,
-                    Pose {
-                        open: 1.,
-                        ..Default::default()
-                    },
-                );
-                c.image(x + 8.5, y + 3., &pic);
+                let lift = self.pointer.lift(Action::Play(scene));
+                let (cx, cy) = (x + 43., y + 36.);
+                if active {
+                    c.dot(cx, cy, 35., soft);
+                    c.dot(cx, cy, 32., WHITE);
+                    if self.preview_remaining > 0. {
+                        // The ring empties over the duration of a preview.
+                        let sweep =
+                            std::f32::consts::TAU * self.preview_remaining / PREVIEW_SECONDS;
+                        let ring: [_; 49] = std::array::from_fn(|i| {
+                            let a = sweep * i as f32 / 48.;
+                            (cx + 33.5 * a.sin(), cy - 33.5 * a.cos())
+                        });
+                        c.stroke(&ring, 2.5, accent);
+                    }
+                }
+                c.dot(cx, cy, 28. + 3. * lift, soft);
+                let size = (69. * self.scale).round() as u32;
+                let pose = Pose {
+                    open: 1.,
+                    ..Default::default()
+                };
+                // Only the hovered tile animates. Reuse the other eleven
+                // thumbnails until the page, DPI or character changes.
+                if self.thumbnails.len() <= i {
+                    self.thumbnails
+                        .push((who, art.render(who, scene, size, pose)));
+                }
+                let moving;
+                let pic = if lift > 0. || active {
+                    let elapsed = if active {
+                        PREVIEW_SECONDS - self.preview_remaining
+                    } else {
+                        self.pointer.phase() * 0.66
+                    };
+                    moving = art.render(
+                        who,
+                        scene,
+                        size,
+                        Pose {
+                            time: elapsed,
+                            breath: (elapsed * 1.64).sin() * 0.5 + 0.5,
+                            ..pose
+                        },
+                    );
+                    &moving
+                } else {
+                    &self.thumbnails[i].1
+                };
+                c.image(x + 8.5, y + 3. - lift * 3., pic);
+                self.pointer.light(c, area, Action::Play(scene), self.scale);
+                if active {
+                    c.rect([cx - 31., y + 71., 62., 20.], 10., accent);
+                }
                 c.center(
-                    x + 43.,
+                    cx,
                     y + 81.,
                     label,
                     12.,
-                    if active { ACCENT } else { FG },
+                    if active { WHITE } else { FG },
                     active,
                 );
                 self.hit(area, Action::Play(scene));
@@ -376,37 +307,94 @@ impl Panel {
             .enumerate()
         {
             let x = 23. + i as f32 * 185.;
+            let cx = x + 87.5;
             let active = who == m.settings.who;
-            let box_ = [x, 104., 175., 172.];
-            c.rect(box_, 16., if active { ACCENT } else { LINE });
-            c.rect(
-                [x + 2., 106., 171., 168.],
-                14.,
-                if i == 0 { 0xebeefe } else { 0xfff3e2 },
-            );
-            c.dot(x + 87., 177., 60., if i == 0 { 0xd1dcfa } else { 0xffe6bd });
+            let lift = self.pointer.lift(Action::Character(who));
+            let wave = if lift > 0. {
+                (std::f32::consts::PI * self.pointer.phase()).sin().powi(2)
+            } else {
+                0.
+            };
+            let area = [x, 104., 175., 172.];
+            let (rim, sky, halo) = match who {
+                Character::Xingling => (0xa6b6ed, 0xeef0ff, 0xd0ddff),
+                Character::Juzi => (0xe5b370, 0xfff5dc, 0xffe4af),
+            };
+            let edge = if active { accent } else { rim };
+            c.dot(cx, 182., 75., edge);
+            c.dot(cx, 182., if active { 72. } else { 73.5 }, WHITE);
+            c.dot(cx, 182., 69.5, sky);
+            c.dot(cx, 188., 58., halo);
+            match who {
+                Character::Xingling => {
+                    c.stroke(
+                        &[(cx - 64., 183.), (cx - 56., 154.), (cx - 35., 131.)],
+                        1.,
+                        rim,
+                    );
+                    c.dot(cx - 64., 183., 2.5, WHITE);
+                    c.star(cx - 56., 154., 6., 0xf4b143);
+                    c.dot(cx - 35., 131., 3., WHITE);
+                    c.star(cx + 52., 146., 4., WHITE);
+                }
+                Character::Juzi => {
+                    // A small paw print in the warm space beside the ears.
+                    for (dx, dy, r) in [
+                        (-6., 0., 2.),
+                        (-2., -4., 2.3),
+                        (3., -4., 2.3),
+                        (7., 0., 2.),
+                        (-2., 5., 3.),
+                        (2., 5., 3.),
+                        (0., 3., 3.),
+                    ] {
+                        c.dot(cx + 54. + dx, 154. + dy, r, 0xf5b264);
+                    }
+                    c.dot(cx - 55., 150., 4., WHITE);
+                    c.dot(cx - 48., 141., 2., WHITE);
+                }
+            }
             let pic = art.render(
                 who,
                 Scene::Normal,
                 (132. * self.scale).round() as u32,
                 Pose {
+                    tilt: wave * 0.09,
+                    wink: wave,
+                    nod: wave * 0.25,
+                    time: wave * 0.21,
+                    breath: wave,
                     open: 1.,
                     ..Default::default()
                 },
             );
-            c.image(x + 21.5, 110., &pic);
+            c.image(cx - 66., 111. - lift * 3. - wave * 2., &pic);
+            self.pointer
+                .light(c, area, Action::Character(who), self.scale);
+            // The enamel nameplate overlaps the bottom of the portrait.
+            c.rect([cx - 46., 241., 92., 30.], 15., edge);
+            c.rect(
+                [cx - 44.5, 242.5, 89., 27.],
+                13.5,
+                if active { accent } else { WHITE },
+            );
+            emblem(c, who, cx - 32., 256., 15.);
             c.center(
-                x + 87.,
-                257.,
+                cx + if active { 2. } else { 10. },
+                256.,
                 who.name(),
                 15.,
-                if active { ACCENT } else { FG },
+                if active { WHITE } else { FG },
                 true,
             );
             if active {
-                mark(c, x + 155., 124., true)
+                c.stroke(
+                    &[(cx + 23., 256.), (cx + 27., 260.), (cx + 35., 251.)],
+                    2.5,
+                    0xffe6a1,
+                );
             }
-            self.hit(box_, Action::Character(who));
+            self.hit(area, Action::Character(who));
         }
         c.text(26., 303., "显示大小", 14., FG, true);
         for (i, name) in ["小", "中", "大", "特大"].into_iter().enumerate() {
@@ -443,20 +431,27 @@ impl Panel {
         c.rect(
             [334., 375., 45., 24.],
             12.,
-            if on { ACCENT } else { 0xcbd4e3 },
+            if on { accent } else { 0xcbd4e3 },
         );
         c.dot(if on { 367. } else { 346. }, 387., 9., WHITE);
         self.hit([23., 365., 360., 42.], Action::Quiet);
     }
 
     fn button(&mut self, c: &mut Canvas, r: [f32; 4], s: &str, a: Action, filled: bool) {
-        c.rect(r, 10., if filled { ACCENT } else { LILAC });
+        let lift = self.pointer.lift(a);
+        let y = r[1] - lift * 1.6;
+        c.rect(
+            [r[0], y, r[2], r[3]],
+            r[3] / 2.,
+            if filled { self.accent() } else { self.soft() },
+        );
+        self.pointer.light(c, r, a, self.scale);
         c.center(
             r[0] + r[2] * 0.5,
-            r[1] + r[3] * 0.5,
+            y + r[3] * 0.5,
             s,
             13.5,
-            if filled { WHITE } else { ACCENT },
+            if filled { WHITE } else { self.accent() },
             true,
         );
         self.hit(r, a)
@@ -504,17 +499,17 @@ impl Panel {
             return;
         }
         if state.busy() {
-            c.dot(203., 178., 37., LILAC);
-            c.star(203., 178., 20., ACCENT);
+            c.dot(203., 178., 37., self.soft());
+            crate::status::emblem(c, self.who, 203., 178., 22.);
             c.center(203., 251., &state.note, 14., FG, true);
             self.button(c, [108., 345., 190., 40.], "取消", Action::Cancel, false);
             return;
         }
         let Some(root) = &state.root else {
-            c.dot(203., 129., 42., LILAC);
-            c.rect([179., 113., 22., 17.], 5., 0x9b9fe9);
-            c.rect([179., 119., 49., 29.], 5., ACCENT);
-            c.star(205., 133., 9., 0xffdc86);
+            c.dot(203., 129., 42., self.soft());
+            c.shade([179., 113., 22., 17.], 5., self.accent(), 145);
+            c.rect([179., 119., 49., 29.], 5., self.accent());
+            crate::status::emblem(c, self.who, 204., 133., 10.);
             c.center(203., 200., "检查开发缓存", 19., FG, true);
             c.center(
                 203.,
@@ -547,8 +542,8 @@ impl Panel {
         c.text(27., 86., &p, 12., MUTED, false);
         self.button(c, [283., 70., 98., 31.], "切换目录", Action::Pick, false);
         if state.list.is_empty() {
-            c.dot(203., 168., 34., LILAC);
-            c.star(203., 167., 17., ACCENT);
+            c.dot(203., 168., 34., self.soft());
+            crate::status::emblem(c, self.who, 203., 167., 19.);
             let tip = if state.summary.is_some() {
                 "可从 Windows 回收站还原，空间尚未释放"
             } else {
@@ -575,8 +570,8 @@ impl Panel {
         for (i, it) in state.list.iter().enumerate().skip(state.offset).take(PAGE) {
             let y = 138. + (i - state.offset) as f32 * 46.;
             let on = state.checked[i];
-            c.rect([23., y, 359., 43.], 8., if on { LILAC } else { PALE });
-            mark(c, 44., y + 21., on);
+            c.rect([23., y, 359., 43.], 8., if on { self.soft() } else { PALE });
+            mark(c, 44., y + 21., on, self.accent());
             let name = c.elide(
                 &it.path.file_name().unwrap_or_default().to_string_lossy(),
                 208.,
@@ -627,11 +622,11 @@ impl Panel {
         }
     }
 }
-fn mark(c: &mut Canvas, x: f32, y: f32, on: bool) {
+fn mark(c: &mut Canvas, x: f32, y: f32, on: bool, accent: Ink) {
     c.rect(
         [x - 9., y - 9., 18., 18.],
         6.,
-        if on { ACCENT } else { 0xbdc7db },
+        if on { accent } else { 0xbdc7db },
     );
     if on {
         c.stroke(
@@ -667,7 +662,53 @@ mod tests {
     use crate::{gpu::Gpu, idle::Act, sensors::Temperature};
 
     #[test]
-    fn monitor_hides_missing_temperatures_and_moves_page_can_play_each_pose() {
+    fn pointer_feedback_is_transient_and_only_matching_releases_activate() {
+        let fonts = Fonts::load().unwrap();
+        let mut art = Portrait::load();
+        let mut m = Model::default();
+        let mut p = Panel::default();
+        for n in 0..60 {
+            m.monitor.feed(Sample {
+                total: 16 << 30,
+                used: 6 << 30,
+                cpu: n as f32,
+                ..Default::default()
+            });
+        }
+        let normal = p.paint(&fonts, &mut art, &m, 1.);
+        assert_eq!(p.click(315, 132), Some(Action::Metric(1))); // No GPU, full-width RAM.
+        assert!(p.point(230, 228, 0.1));
+        assert!(p.tick(0.18, 0.));
+        let hover = p.paint(&fonts, &mut art, &m, 1.);
+        crate::test_image(&hover, "inspect");
+        assert!(normal.data() != hover.data());
+        assert!(!p.point(255, 228, 0.2));
+        assert!(p.tick(0.29, 0.));
+        let another = p.paint(&fonts, &mut art, &m, 1.);
+        assert!(another.data() != hover.data());
+        assert!(!p.tick(0.5, 0.));
+        p.down(255, 228, 0.51);
+        let pressed = p.paint(&fonts, &mut art, &m, 1.);
+        assert!(pressed.data() != another.data());
+        assert_eq!(p.up(55, 150, 0.6), None);
+        p.down(55, 150, 0.7);
+        p.leave(true);
+        assert_eq!(p.up(55, 150, 0.8), None);
+        p.down(44, 155, 0.9);
+        assert_eq!(p.up(55, 150, 1.), Some(Action::Metric(1)));
+        p.leave(false);
+        assert!(p.paint(&fonts, &mut art, &m, 1.).data() == normal.data());
+        m.tab = Tab::Looks;
+        m.moves = true;
+        p.paint(&fonts, &mut art, &m, 1.5);
+        assert_eq!(p.thumbnails.len(), 12);
+        p.reset();
+        assert!(!p.pointed() && p.thumbnails.is_empty());
+        assert!(p.click(50, 150).is_none());
+    }
+
+    #[test]
+    fn all_temperatures_coexist_with_metric_details_and_disappear_when_missing() {
         let fonts = Fonts::load().unwrap();
         let mut art = Portrait::load();
         let mut model = Model::default();
@@ -679,11 +720,13 @@ mod tests {
                 Gpu {
                     id: 1,
                     name: "A".into(),
+                    capacity: Some(1 << 30),
                     ..Default::default()
                 },
                 Gpu {
                     id: 2,
                     name: "B".into(),
+                    capacity: Some(2 << 30),
                     ..Default::default()
                 },
             ],
@@ -700,24 +743,67 @@ mod tests {
                 .collect(),
         );
         model.monitor.metric = 4;
-        panel.paint(&fonts, &mut art, &model, 1.);
-        assert_eq!(panel.click(210, 81), Some(Action::Temperatures(Some(0))));
-        assert_eq!(panel.click(188, 257), Some(Action::Metric(4)));
-        assert_eq!(panel.click(188, 300), Some(Action::Metric(5)));
-        assert_eq!(panel.click(310, 344), Some(Action::NextGpu));
-        model.monitor.temperature_page = Some(0);
         let list = panel.paint(&fonts, &mut art, &model, 1.);
         crate::test_image(&list, "temps");
-        assert_eq!(panel.click(331, 364), Some(Action::Temperatures(Some(1))));
+        assert_eq!(list.height(), H as u32);
+        assert_eq!(panel.click(210, 81), None);
+        assert_eq!(panel.click(188, 221), Some(Action::Metric(4)));
+        assert_eq!(panel.click(285, 139), Some(Action::Metric(5)));
+        assert_eq!(panel.click(95, 159), Some(Action::Metric(1)));
+        assert_eq!(panel.click(310, 351), Some(Action::NextGpu));
+        for n in [1, 2, 3, 4, 5, 6, 7, 10, 16] {
+            model.monitor.set_temperatures(
+                (0..n)
+                    .map(|i| Temperature {
+                        kind: Kind::Disk,
+                        name: format!("磁盘 {i}"),
+                        gpu_id: None,
+                        celsius: 32. + i as f32,
+                    })
+                    .collect(),
+            );
+            let frame = panel.paint(&fonts, &mut art, &model, 1.5);
+            let extra = (height(&model) - H) as i32;
+            assert_eq!(frame.height(), (height(&model) * 1.5).ceil() as u32);
+            let sensors = panel
+                .pointer
+                .inspectable
+                .iter()
+                .filter(|r| r[1] >= 294.)
+                .collect::<Vec<_>>();
+            assert_eq!(sensors.len(), n);
+            for &&[x, y, w, h] in &sensors {
+                assert!(x + w <= 384. && y + h <= 340. + extra as f32);
+                assert_eq!(
+                    panel.click(((x + 8.) * 1.5) as i32, ((y + 8.) * 1.5) as i32),
+                    None
+                );
+            }
+            assert_eq!(
+                panel.click(465, (351 + extra) * 3 / 2),
+                Some(Action::NextGpu)
+            );
+        }
         model.monitor.set_temperatures(Vec::new());
         panel.paint(&fonts, &mut art, &model, 1.);
-        assert_eq!(panel.click(210, 81), None);
+        assert_eq!(height(&model), H);
+        assert_eq!(panel.pointer.inspectable.len(), 4);
+        assert_eq!(panel.click(188, 257), Some(Action::Metric(4)));
+    }
+
+    #[test]
+    fn moves_page_can_play_each_pose() {
+        let fonts = Fonts::load().unwrap();
+        let mut art = Portrait::load();
+        let mut model = Model::default();
+        let mut panel = Panel::default();
         model.tab = Tab::Looks;
         model.moves = true;
         for who in [Character::Xingling, Character::Juzi] {
             model.settings.who = who;
             model.playing = Some(Scene::Idle(Act::Sleep));
             let moves = panel.paint(&fonts, &mut art, &model, 1.5);
+            assert_eq!(panel.click(36, 162), None);
             crate::test_image(
                 &moves,
                 if who == Character::Juzi {
@@ -747,13 +833,20 @@ mod tests {
         };
         for i in 0..60 {
             let peak = |c: f64, w: f64| (-((i as f64 - c) / w).powi(2)).exp();
+            let used = ((58. + (i as f32 * 0.15).cos() * 3.8) * 0.01 * (32u64 << 30) as f32) as u64;
             model.monitor.feed(Sample {
                 cpu: (10.
                     + noise() * 16.
                     + peak(18., 5.) * 49.
                     + peak(34., 3.) * 45.
                     + peak(51., 6.) * 24.) as f32,
-                memory: 57. + (i as f32 * 0.15).cos() * 3.8 + noise() as f32 * 3.,
+                used,
+                total: 32 << 30,
+                memory: 100. * used as f32 / (32u64 << 30) as f32,
+                top_memory: vec![
+                    ("studio.exe".into(), 3 << 30),
+                    ("editor.exe".into(), 580 << 20),
+                ],
                 disk_ok: true,
                 network_ok: true,
                 download: (noise() * 0.19 + peak(16., 9.) + peak(44., 5.) + peak(55., 6.) * 0.5)
@@ -787,6 +880,18 @@ mod tests {
         }
         model.monitor.set_temperatures(vec![
             Temperature {
+                kind: Kind::Cpu,
+                name: "CPU 0 封装".into(),
+                celsius: 51.,
+                gpu_id: None,
+            },
+            Temperature {
+                kind: Kind::Gpu,
+                name: "集成显卡".into(),
+                celsius: 39.,
+                gpu_id: Some(7),
+            },
+            Temperature {
                 kind: Kind::Gpu,
                 name: "独立显卡".into(),
                 celsius: 62.,
@@ -803,7 +908,7 @@ mod tests {
         let mut panel = Panel::default();
         for scale in [1., 1.5] {
             for (tab, name, action, point) in [
-                (Tab::Monitor, "monitor", Action::Metric(2), (200., 190.)),
+                (Tab::Monitor, "monitor", Action::Metric(2), (200., 248.)),
                 (
                     Tab::Looks,
                     "looks",
@@ -823,11 +928,49 @@ mod tests {
                     Some(Action::Close)
                 );
                 crate::test_image(&frame, &format!("{name}{scale}"));
+                let (local_x, local_y) =
+                    panel.content_point(((393. * scale) as i32, (88. * scale) as i32));
+                assert_eq!(panel.click(local_x, local_y), Some(Action::Close));
+                assert_eq!(frame.pixel(1, 1).unwrap().alpha(), 0);
+                if tab == Tab::Looks && scale == 1. {
+                    assert_eq!(panel.click(24, 105), None);
+                }
+                model.settings.who = Character::Juzi;
+                let cat = panel.paint(&fonts, &mut art, &model, scale);
+                assert_eq!(cat.pixel(1, 1).unwrap().alpha(), 0);
+                assert_eq!(cat.width(), frame.width());
+                assert_eq!(cat.height(), frame.height());
+                assert!(
+                    frame
+                        .pixels()
+                        .iter()
+                        .zip(cat.pixels())
+                        .filter(|(a, b)| (a.alpha() > 128) != (b.alpha() > 128))
+                        .count()
+                        > 2000
+                );
+                crate::test_image(&cat, &format!("cat-{name}{scale}"));
+                model.settings.who = Character::Xingling;
                 if tab == Tab::Monitor
                     && scale == 1.5
                     && std::env::var_os("DESKLING_PREVIEW_DIR").is_some()
                 {
-                    let mut demo = Canvas::new(&fonts, scale, 862., 496.);
+                    let mut themes = Canvas::new(&fonts, scale, W * 2., H);
+                    themes.image(0., 0., &frame);
+                    themes.image(W, 0., &cat);
+                    crate::test_image(&themes.img, "themes");
+                    panel.point(545, 57, 0.5);
+                    panel.tick(0.7, 0.);
+                    crate::test_image(&panel.paint(&fonts, &mut art, &model, scale), "fold");
+                    panel.point(319, 292, 1.);
+                    panel.tick(1.2, 0.);
+                    let hover = panel.paint(&fonts, &mut art, &model, scale);
+                    crate::test_image(&hover, "history");
+                    panel.leave(false);
+                    model.monitor.metric = 1;
+                    crate::test_image(&panel.paint(&fonts, &mut art, &model, scale), "ram");
+                    model.monitor.metric = 4;
+                    let mut demo = Canvas::new(&fonts, scale, 924., 566.);
                     for (i, p) in demo
                         .img
                         .data_mut()
@@ -836,8 +979,8 @@ mod tests {
                         .iter_mut()
                         .enumerate()
                     {
-                        let x = (i % 1293) as f32 / 1293.;
-                        let y = (i / 1293) as f32 / 744.;
+                        let x = (i % 1386) as f32 / 1386.;
+                        let y = (i / 1386) as f32 / 849.;
                         let light =
                             |a: f32, b: f32| (-((x - a).powi(2) + (y - b).powi(2)) * 6.).exp();
                         let blue = light(0.96, 0.88);
@@ -851,14 +994,14 @@ mod tests {
                     }
                     for _ in 0..150 {
                         let (x, y, r) =
-                            (noise() as f32 * 862., noise() as f32 * 496., noise() as f32);
+                            (noise() as f32 * 924., noise() as f32 * 566., noise() as f32);
                         if r > 0.95 {
                             demo.star(x, y, 4., 0xffdf9b)
                         } else {
                             demo.dot(x, y, 0.35 + 0.87 * r, 0xa3bce4)
                         }
                     }
-                    demo.image(33., 33., &frame);
+                    demo.image(28., 25., &frame);
                     let girl = art.render(
                         Character::Xingling,
                         Scene::Idle(Act::Drink),
@@ -872,7 +1015,7 @@ mod tests {
                             ..Default::default()
                         },
                     );
-                    demo.image(435., 61., &girl);
+                    demo.image(492., 112., &girl);
                     crate::test_image(&demo.img, "deskling");
                 }
             }
