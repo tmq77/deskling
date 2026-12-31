@@ -1,5 +1,6 @@
 //! Deformation channels for the embedded Xingling rig. The byte ranges and
 //! parameter axes belong to this specific model, not a general MOC3 importer.
+use crate::drag::Response;
 use serde::Deserialize;
 
 const MOC: &[u8] = include_bytes!("../assets/xingling.moc3");
@@ -165,6 +166,8 @@ impl Spring {
 
 #[derive(Clone, Copy, Default)]
 pub struct Pose {
+    pub drag: Response,
+    pub lag: (f32, f32),
     pub turn: f32,
     pub nod: f32,
     pub eye_x: f32,
@@ -178,6 +181,8 @@ pub struct Pose {
 }
 #[derive(Default)]
 pub struct Motion {
+    trailing_x: Spring,
+    trailing_y: Spring,
     yaw: Spring,
     pitch: Spring,
     gaze_x: Spring,
@@ -192,7 +197,7 @@ impl Motion {
     pub fn blink(&mut self, t: f32) {
         self.next_blink = t;
     }
-    pub fn tick(&mut self, t: f32, target: (f32, f32)) -> Pose {
+    pub fn tick(&mut self, t: f32, target: (f32, f32), drag: Response) -> Pose {
         if self.next_blink == 0. {
             self.next_blink = t + 1.9
         }
@@ -214,8 +219,19 @@ impl Motion {
         let dt = (t - self.last).clamp(0., 0.08);
         self.last = t;
         let steps = (dt * 180.).ceil() as usize;
+        // The roots move with the body. Tips, paws and tail follow a softer
+        // spring so they can continue travelling through a direction change.
+        if !drag.active() {
+            self.trailing_x = Spring::default();
+            self.trailing_y = Spring::default();
+        }
         for _ in 0..steps {
             let h = dt / steps as f32;
+            if drag.active() {
+                self.trailing_x.step(drag.x, h, 175., 17.);
+                self.trailing_y
+                    .step(drag.y + drag.land * 0.72, h, 210., 18.);
+            }
             self.gaze_x.step(target.0, h, 1590., 73.);
             self.gaze_y.step(target.1, h, 1590., 73.);
             self.yaw.step(target.0, h, 109., 18.);
@@ -227,12 +243,22 @@ impl Motion {
                 11.,
             );
         }
+        let wince = smooth(((drag.force - 0.36) / 0.44).clamp(0., 1.));
+        let wobble = drag.dizzy * (t * 9.).sin();
+        let shut = wince.max(drag.dizzy).max(drag.sleepy * 0.94);
         Pose {
-            turn: self.yaw.pos,
-            nod: self.pitch.pos,
-            eye_x: self.gaze_x.pos,
+            drag,
+            lag: (
+                self.trailing_x.pos.clamp(-1., 1.),
+                self.trailing_y.pos.clamp(-1., 1.),
+            ),
+            turn: (self.yaw.pos + 0.26 * drag.x).clamp(-1., 1.),
+            nod: (self.pitch.pos - 0.28 * drag.land - 0.37 * drag.sleepy).clamp(-1., 1.),
+            eye_x: self.gaze_x.pos - 0.28 * drag.x,
             eye_y: self.gaze_y.pos,
-            open,
+            tilt: 0.112 * drag.x + 0.065 * wobble + 0.055 * drag.sleepy
+                - 0.046 * drag.held * (1. - drag.force),
+            open: open * (1. - shut),
             breath: 0.5 - 0.5 * (1.64 * t + 0.4 * (0.67 * t).sin()).cos(),
             swing: self.tails.pos.clamp(-1., 1.),
             time: t,
@@ -245,14 +271,34 @@ impl Motion {
 mod tests {
     use super::*;
     #[test]
+    fn a_direction_change_reaches_the_head_before_the_tips() {
+        let mut m = Motion::default();
+        let sample = |x| Response {
+            held: 1.,
+            x,
+            force: 0.95,
+            ..Default::default()
+        };
+        for i in 1..=12 {
+            m.tick(i as f32 / 60., (0., 0.), sample(0.76));
+        }
+        let turn = m.tick(13. / 60., (0., 0.), sample(-0.76));
+        assert!(turn.tilt < 0. && turn.lag.0 > 0.);
+        assert_eq!(turn.open, 0.);
+        let rest = m.tick(1., (0., 0.), Response::default());
+        assert_eq!(rest.lag, (0., 0.));
+        assert_eq!(rest.open, 1.);
+        assert_eq!(rest.tilt, 0.);
+    }
+    #[test]
     fn eyes_lead_and_blink() {
         let mut m = Motion::default();
-        let p = m.tick(0.05, (1., 1.));
+        let p = m.tick(0.05, (1., 1.), Response::default());
         assert!(p.eye_x > p.turn && p.eye_y > p.nod);
         m.blink(0.1);
-        m.tick(0.1, (1., 1.));
-        assert_eq!(m.tick(0.22, (1., 1.)).open, 0.);
-        assert_eq!(m.tick(0.41, (1., 1.)).open, 1.);
+        m.tick(0.1, (1., 1.), Response::default());
+        assert_eq!(m.tick(0.22, (1., 1.), Response::default()).open, 0.);
+        assert_eq!(m.tick(0.41, (1., 1.), Response::default()).open, 1.);
     }
     #[test]
     fn animated_chest_stationary_desk() {

@@ -51,6 +51,7 @@ pub enum Event {
     Down(i32, i32),
     Drag(i32, i32),
     Up(i32, i32),
+    LostCapture,
     Panel(i32, i32),
     Wheel(i32),
     Toggle,
@@ -126,8 +127,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 ReleaseCapture();
             }
             WM_CAPTURECHANGED if !panel && DRAGGING.replace(false) => {
-                let p = cursor_pos();
-                post(Input(Event::Up(p.x, p.y)));
+                // Another window took the pointer. Finish at the last drag
+                // position without turning loss of capture into a click.
+                post(Input(Event::LostCapture));
             }
             WM_MOUSEWHEEL if panel => {
                 let delta = WHEEL.get() + ((wp >> 16) as i16 as i32);

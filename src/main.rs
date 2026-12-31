@@ -2,6 +2,7 @@
 
 mod app;
 mod clean;
+mod drag;
 mod gpu;
 mod host;
 mod idle;

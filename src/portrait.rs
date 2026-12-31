@@ -1,4 +1,6 @@
 mod actions;
+mod juzi;
+mod sparkles;
 use crate::{
     idle::Act,
     motion::{Pose, Rig},
@@ -31,6 +33,7 @@ impl Character {
 pub enum Scene {
     #[default]
     Normal,
+    Carried,
     Busy,
     Memory,
     Gaming,
@@ -53,6 +56,7 @@ fn texture(data: &[u8]) -> RgbaImage {
 
 pub struct Portrait {
     atlas: RgbaImage,
+    kitten: RgbaImage,
     actions: actions::Library,
     rig: Rig,
 }
@@ -60,7 +64,10 @@ impl Portrait {
     pub fn load() -> Self {
         let raw = texture(include_bytes!("../assets/xingling-atlas.png"));
         assert_eq!(raw.dimensions(), (1254, 1254));
+        let kitten = texture(include_bytes!("../assets/juzi-drag.png"));
+        assert_eq!(kitten.dimensions(), (1536, 1024));
         Self {
+            kitten,
             // Filter once in premultiplied space so fine lashes and loose strands
             // do not shimmer when projected down to desktop scale.
             atlas: imageops::resize(&raw, 627, 627, imageops::FilterType::Triangle),
@@ -69,21 +76,32 @@ impl Portrait {
         }
     }
     pub fn render(&mut self, who: Character, scene: Scene, side: u32, p: Pose) -> Pixmap {
-        match (who, scene) {
+        let mut img = match (who, scene) {
+            (Character::Juzi, Scene::Carried) => juzi::render(&self.kitten, side, p),
             (
                 Character::Xingling,
                 Scene::Normal
+                | Scene::Carried
                 | Scene::Sweep
                 | Scene::Happy
                 | Scene::Idle(Act::Calm | Act::Look | Act::Wink | Act::Tilt),
             ) => self.girl(side, p),
             _ => self.actions.render(who, scene, side, p),
-        }
+        };
+        sparkles::draw(&mut img, who, p);
+        img
     }
     fn girl(&mut self, size: u32, p: Pose) -> Pixmap {
         self.rig.update(&p);
         let rig = &self.rig;
         let mut frame = Frame::new(size, &self.atlas, 0.5);
+        // The desk and elbows stay put. The shoulders take the load first,
+        // then the neck and the two strands follow on different time scales.
+        let d = p.drag;
+        let lean = d.x * 43.;
+        let drop = 35. * d.land + 17. * d.y + 17. * d.sleepy + 6. * d.held;
+        let head_x = lean + d.x * 8.;
+        let head_y = (drop + 8. * d.land).max(-5.);
         // Refit the original deformation fields to the new, longer silhouette.
         // Each tail starts underneath its ribbon and lags behind at the tip.
         for i in 0..2 {
@@ -99,12 +117,21 @@ impl Portrait {
                 let (dx, dy) = rig.hair(i, u, v);
                 let b = (sy / 560.).clamp(0., 1.);
                 let (anchor_x, anchor_y) = rig.face(0.5 + dir * 0.324, 0.225);
+                let lag = b * b * (3. - 2. * b);
+                // Bend the whole lock upward at the edge without pinching the
+                // curl. Every strand at a given height keeps its original width.
+                let swing = p.lag.0 * 102. + d.x * 32.;
+                let outward = (dir * swing).max(0.);
+                let tip = swing - dir * (outward - 42. * (outward / 42.).tanh());
+                let drift = (head_x + 176. * p.tilt) * (1. - lag) + tip * lag;
                 (
-                    430. + 176. * p.tilt
+                    430. + drift
                         + dir * (104. + sx * 0.354 + sy * 0.093)
                         + anchor_x * 0.53
                         + (dx - anchor_x) * b * 0.67,
                     93. + dir * 104. * p.tilt
+                        + head_y * (1. - lag)
+                        + (p.lag.1 * 84. - d.force * 42. - 0.33 * outward) * lag
                         + sy * 0.99
                         + anchor_y * 0.52
                         + (dy - anchor_y) * b * 0.75,
@@ -118,15 +145,17 @@ impl Portrait {
             let (tx, ty) = rig.body(0.5, 0.08);
             let bend = (1. - v) * fx * 0.45 + v * tx * 0.65;
             (
-                430. + (u - 0.5) * 83. + bend,
-                236. + v * 86. + (1. - v) * fy * 0.47 + v * ty * 0.67,
+                430. + (u - 0.5) * 83. + bend + (1. - v) * head_x + v * lean,
+                236. + v * 86. + (1. - v) * (fy * 0.47 + head_y) + v * (ty * 0.67 + drop),
             )
         });
         frame.grid([1., 665., 624., 1251.], 16, 18, |x, y, u, v| {
             let (dx, dy) = rig.body(u, v);
+            let shoulder = ((1060. - y) / 285.).clamp(0., 1.);
+            let weight = shoulder * shoulder * (3. - 2. * shoulder);
             (
-                430. + (x - 320.) * 0.96 + dx * 0.65,
-                294. + (y - 682.) * 0.966 + dy * 0.67,
+                430. + (x - 320.) * 0.96 + dx * 0.65 + lean * weight,
+                294. + (y - 682.) * 0.966 + dy * 0.67 + (drop + (x - 320.) * 0.079 * d.x) * weight,
             )
         });
         // Keep source eyelashes and iris detail. Rows concentrate on the
@@ -136,8 +165,12 @@ impl Portrait {
             let (_, center) = rig.face(0.5, v);
             let (gx, gy) = eye_deform(x, y, p);
             (
-                430. + (x - 319. + gx) * 0.544 + dx * 0.57 - (y - 475.) * 0.544 * p.tilt,
-                14. + (y + gy) * 0.544 + dy * 0.30 + center * 0.21 + (x - 319.) * 0.544 * p.tilt,
+                430. + head_x + (x - 319. + gx) * 0.544 + dx * 0.57 - (y - 475.) * 0.544 * p.tilt,
+                14. + head_y
+                    + (y + gy) * 0.544
+                    + dy * 0.30
+                    + center * 0.21
+                    + (x - 319.) * 0.544 * p.tilt,
             )
         });
         frame.finish()
@@ -171,9 +204,16 @@ fn eye_deform(x: f32, y: f32, p: Pose) -> (f32, f32) {
     } else {
         shut - y
     };
+    let d = p.drag;
+    let alert = d.held * (1. - d.force) * (1. - d.sleepy);
+    let brow = fade((32. - (y - 289.).abs()) / 23.) * fade((1.42 - k.abs()) / 0.5);
+    let widen = (y - 353.) * 0.28 * fade((63. - (y - 353.).abs()) / 35.) * weight * alert * open;
+    let brow_lift = brow * (-14. * alert - 18. * k * d.force);
+    let lip = fade((28. - (y - 469.).abs()) / 20.) * fade((49. - (x - 320.).abs()) / 35.);
     (
         p.eye_x * 10.5 * iris,
-        -p.eye_y * 5. * iris + lid * weight * (1. - open),
+        -p.eye_y * 5. * iris + lid * weight * (1. - open) + widen + brow_lift
+            - 6. * lip * (alert + d.force),
     )
 }
 
@@ -315,6 +355,74 @@ impl<'a> Frame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn carried_poses_have_clear_margins_and_a_stationary_desk() {
+        use crate::{drag::Response, motion::Motion};
+        let mut art = Portrait::load();
+        let mut board = Pixmap::new(4 * 288, 4 * 288).unwrap();
+        let mut desk = None;
+        board.fill(tiny_skia::Color::from_rgba8(41, 54, 95, 255));
+        for (i, (x, y, force, dizzy, sleepy, land)) in [
+            (0., 0., 0., 0., 0., 0.),
+            (-0.4, 0., 0.35, 0., 0., 0.),
+            (-0.9, 0., 0.92, 0., 0., 0.),
+            (0.9, 0., 0.9, 1., 0., 0.),
+            (0., 0., 0., 0., 1., 0.),
+            (0., -0.9, 0.9, 0., 0., 0.),
+            (0., 0.9, 0.9, 0., 0., 0.),
+            (0., 0., 0., 0., 0., 0.89),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut m = Motion::default();
+            let mut p = Pose::default();
+            for k in 0..20 {
+                p = m.tick(
+                    k as f32 / 60.,
+                    (0., 0.),
+                    Response {
+                        held: if land == 0. { 1. } else { 0. },
+                        x,
+                        y,
+                        force,
+                        dizzy,
+                        sleepy,
+                        land,
+                    },
+                );
+            }
+            for (row, who) in [Character::Xingling, Character::Juzi]
+                .into_iter()
+                .enumerate()
+            {
+                let frame = art.render(who, Scene::Carried, 288, p);
+                board.draw_pixmap(
+                    (i % 4) as i32 * 288,
+                    ((i / 4) * 2 + row) as i32 * 288,
+                    frame.as_ref(),
+                    &Default::default(),
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+                if row == 0 {
+                    let front_edge = &frame.data()[269 * 288 * 4..281 * 288 * 4];
+                    assert!(frame.pixel(144, 275).unwrap().alpha() > 245);
+                    assert!(desk.get_or_insert_with(|| front_edge.to_vec()) == front_edge);
+                }
+                for k in 0..288 {
+                    for (x, y) in [(0, k), (287, k), (k, 0), (k, 287)] {
+                        assert!(
+                            frame.pixel(x, y).unwrap().alpha() < 64,
+                            "pose {i} clips {who:?} at {x},{y}"
+                        );
+                    }
+                }
+                assert!(frame.pixels().iter().filter(|px| px.alpha() > 128).count() > 15000);
+            }
+        }
+        crate::test_image(&board, "drag-poses");
+    }
     #[test]
     fn action_frames_move_without_losing_the_transparent_margin() {
         let mut art = Portrait::load();

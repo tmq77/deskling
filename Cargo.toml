@@ -1,6 +1,6 @@
 [package]
 name = "deskling"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "桌灵 · Windows 原生桌面伙伴"
 license = "MIT"

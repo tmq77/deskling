@@ -1,4 +1,5 @@
 use crate::{
+    drag::{Reaction, Response},
     host::{self, Event, Host},
     idle::{Act, Idle},
     metrics,
@@ -83,6 +84,58 @@ struct Drag {
     origin: Point,
     moved: bool,
 }
+
+// Keep the desktop anchor literal. All lag and rebound happen inside the
+// character, so dropping one always saves the point chosen by the user.
+#[derive(Default)]
+struct Pickup {
+    pointer: Option<Drag>,
+    reaction: Reaction,
+    tidy_until: f32,
+}
+impl Pickup {
+    fn start(&mut self, t: f32, start: Point, origin: Point, scene: Scene) {
+        // Moving the mouse to reach a sleeping pet may already have woken it.
+        let sleepy = matches!(scene, Scene::Idle(Act::Sleep | Act::Wake));
+        self.reaction.press(t, start, sleepy);
+        self.pointer = Some(Drag {
+            start,
+            origin,
+            moved: false,
+        });
+        self.tidy_until = 0.;
+    }
+    fn track(&mut self, t: f32, xy: Point, scale: f32) -> Option<Point> {
+        let p = self.pointer.as_mut()?.update(xy, scale)?;
+        self.reaction.sample(t, xy, scale);
+        Some(p)
+    }
+    fn finish(&mut self, t: f32) -> Option<bool> {
+        let moved = self.pointer.take()?.moved;
+        self.reaction.release(t, moved);
+        if moved {
+            self.tidy_until = t + 2.3;
+        }
+        Some(moved)
+    }
+    fn scene(&mut self, t: f32, normal: Scene, model: &Model) -> (Scene, Response) {
+        let response = self.reaction.update(t);
+        // A very short tap must not flash the hanging cat before a panel click.
+        let tap = self.pointer.as_ref().is_some_and(|d| !d.moved) && response.held < 0.55;
+        if response.active() && !tap {
+            (Scene::Carried, response)
+        } else if t < self.tidy_until
+            && model.settings.who == Character::Xingling
+            && !model.settings.quiet
+            && model.playing.is_none()
+            && !model.clean.busy()
+        {
+            (Scene::Idle(Act::Hair), Response::default())
+        } else {
+            (normal, Response::default())
+        }
+    }
+}
 impl Drag {
     fn update(&mut self, screen: Point, scale: f32) -> Option<Point> {
         let dx = screen.0 - self.start.0;
@@ -110,7 +163,7 @@ struct App {
     last_move: f32,
     success_until: f32,
     cursor: Point,
-    drag: Option<Drag>,
+    pickup: Pickup,
     visible: bool,
     dirty: bool,
     move_panel: bool,
@@ -170,7 +223,7 @@ impl App {
             last_move: 0.,
             success_until: 0.,
             cursor: (0, 0),
-            drag: None,
+            pickup: Pickup::default(),
             visible: false,
             dirty: true,
             move_panel: true,
@@ -216,11 +269,13 @@ impl App {
                 self.model.playing = None;
             }
             Action::Play(scene) => {
+                self.pickup.tidy_until = 0.;
                 self.model.playing = Some(scene);
                 self.preview_until = t + 5.;
             }
             Action::Character(who) => {
                 self.model.playing = None;
+                self.pickup = Pickup::default();
                 self.transition = Transition::default();
                 s.who = who;
                 self.refresh_pet = true;
@@ -294,29 +349,35 @@ impl App {
         for event in events {
             match event {
                 Event::Down(x, y) => {
-                    self.drag = Some(Drag {
-                        start: (x, y),
-                        origin: self.model.settings.anchor.unwrap(),
-                        moved: false,
-                    })
+                    self.pickup.start(
+                        t,
+                        (x, y),
+                        self.model.settings.anchor.unwrap(),
+                        self.last_scene,
+                    );
                 }
                 Event::Drag(x, y) => {
-                    if let Some(drag) = &mut self.drag
-                        && let Some(p) = drag.update((x, y), scale)
-                    {
+                    if let Some(p) = self.pickup.track(t, (x, y), scale) {
                         self.model.settings.anchor = Some(p);
                     }
                 }
-                Event::Up(x, y) => {
-                    if let Some(mut drag) = self.drag.take() {
-                        if let Some(p) = drag.update((x, y), scale) {
-                            self.model.settings.anchor = Some(p);
+                Event::Up(..) | Event::LostCapture => {
+                    if let Event::Up(x, y) = event
+                        && let Some(p) = self.pickup.track(t, (x, y), scale)
+                    {
+                        self.model.settings.anchor = Some(p);
+                    }
+                    match self.pickup.finish(t) {
+                        Some(true) => {
+                            self.dirty |= self.model.playing.take().is_some();
                             self.refresh_pet = true;
                             self.move_panel = true;
-                        } else {
+                        }
+                        Some(false) if matches!(event, Event::Up(..)) => {
                             self.toggle(host);
                             self.motion.blink(t);
                         }
+                        _ => {}
                     }
                 }
                 Event::Panel(x, y) => {
@@ -429,7 +490,9 @@ impl App {
             self.refresh_pet = true
         }
         self.poll(t);
-        let released = events.iter().any(|e| matches!(e, Event::Up(..)));
+        let released = events
+            .iter()
+            .any(|e| matches!(e, Event::Up(..) | Event::LostCapture));
         let before = self.model.settings.anchor;
         self.respond(host, events, t, scale);
         let cursor = host.cursor();
@@ -452,20 +515,24 @@ impl App {
         if released && self.refresh_pet {
             self.save()
         }
-        let scene = self.scene(t);
+        let normal = self.scene(t);
+        let (scene, response) = self.pickup.scene(t, normal, &self.model);
         let who = self.model.settings.who;
         let tracking = !self.model.settings.quiet && t - self.last_move < 0.75;
-        let pose = self.pose((x, y), t, side, scene);
-        let interval =
-            if self.transition.active(t) || tracking || (pose.open > 0. && pose.open < 1.) {
-                0.025
-            } else if scene == Scene::Idle(Act::Sleep) {
-                0.12
-            } else if matches!(scene, Scene::Normal | Scene::Idle(Act::Chin)) {
-                0.081
-            } else {
-                0.045
-            };
+        let pose = self.pose((x, y), t, side, scene, response);
+        let interval = if response.active()
+            || self.transition.active(t)
+            || tracking
+            || (pose.open > 0. && pose.open < 1.)
+        {
+            0.025
+        } else if scene == Scene::Idle(Act::Sleep) {
+            0.12
+        } else if matches!(scene, Scene::Normal | Scene::Idle(Act::Chin)) {
+            0.081
+        } else {
+            0.045
+        };
         if self.refresh_pet || self.last_scene != scene || t - self.last_frame >= interval {
             let mut image = self.portrait.render(who, scene, side as u32, pose);
             if scene == Scene::Idle(Act::Sleep) {
@@ -473,7 +540,13 @@ impl App {
             } else if self.model.playing.is_none() {
                 self.badge(&mut image, scene, scale)
             }
-            let changed = scene != self.last_scene;
+            // Xingling keeps the same rig when picked up from her desk.
+            let same_rig = who == Character::Xingling
+                && matches!(
+                    (self.last_scene, scene),
+                    (Scene::Normal, Scene::Carried) | (Scene::Carried, Scene::Normal)
+                );
+            let changed = scene != self.last_scene && !same_rig;
             let frame = self.transition.frame(image, t, changed);
             host.pet(x - side / 2, y - side, frame);
             self.refresh_pet = false;
@@ -506,7 +579,7 @@ impl App {
         }
     }
 
-    fn pose(&mut self, (x, y): Point, t: f32, size: i32, scene: Scene) -> Pose {
+    fn pose(&mut self, (x, y): Point, t: f32, size: i32, scene: Scene, drag: Response) -> Pose {
         let target = if self.model.settings.quiet {
             (0., 0.)
         } else {
@@ -518,7 +591,7 @@ impl App {
                 (dy * 0.72).tanh() * weight * 0.89 + (t * 0.73).cos() * 0.023,
             )
         };
-        let mut p = self.motion.tick(t, target);
+        let mut p = self.motion.tick(t, target, drag);
         if let Scene::Idle(act) = scene {
             let phase = self.idle.phase();
             let pulse = (std::f32::consts::PI * phase).sin().powi(2);
@@ -610,6 +683,35 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tap_drag_capture_loss_and_landing_preserve_the_drop_point() {
+        let mut pickup = Pickup::default();
+        let mut model = Model::default();
+        let normal = Scene::Busy;
+        pickup.start(0., (150, 150), (430, 490), normal);
+        assert_eq!(pickup.track(0.025, (155, 151), 1.5), None);
+        assert_eq!(pickup.scene(0.03, normal, &model).0, normal);
+        assert_eq!(pickup.finish(0.04), Some(false));
+        assert_eq!(pickup.scene(0.06, normal, &model).0, normal);
+        pickup.start(1., (150, 150), (430, 490), Scene::Idle(Act::Wake));
+        let (s, p) = pickup.scene(1.14, normal, &model);
+        assert_eq!(s, Scene::Carried);
+        assert!(p.sleepy > 0.8);
+        assert_eq!(pickup.track(1.16, (45, 200), 1.5), Some((325, 540)));
+        assert_eq!(pickup.finish(1.17), Some(true));
+        // An extra mouse-up after capture was stolen cannot toggle the panel.
+        assert_eq!(pickup.finish(1.18), None);
+        assert_eq!(pickup.track(1.19, (0, 0), 1.5), None);
+        assert!(pickup.scene(1.23, normal, &model).1.land > 0.);
+        assert_eq!(pickup.scene(2., normal, &model).0, Scene::Idle(Act::Hair));
+        model.settings.quiet = true;
+        assert_eq!(pickup.scene(2.1, normal, &model).0, normal);
+        model.settings.quiet = false;
+        model.settings.who = Character::Juzi;
+        assert_eq!(pickup.scene(2.2, normal, &model).0, normal);
+        model.settings.who = Character::Xingling;
+        assert_eq!(pickup.scene(3.5, normal, &model).0, normal);
+    }
     #[test]
     fn system_load_and_session_idle_are_independent() {
         assert_eq!(activity(Load::Low, Act::Calm, 0.), Scene::Normal);
