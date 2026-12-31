@@ -3,7 +3,8 @@ use crate::{
     motion::Pose,
     paint::*,
     portrait::{Character, Portrait, Scene},
-    state::{Cleanup, Model, Monitor, PAGE, Tab},
+    sensors::Kind,
+    state::{Cleanup, Load, Model, Monitor, PAGE, Tab},
 };
 use tiny_skia::Pixmap;
 
@@ -15,6 +16,10 @@ pub enum Action {
     Tab(Tab),
     Close,
     Metric(usize),
+    NextGpu,
+    Temperatures(Option<usize>),
+    ShowMoves(bool),
+    Play(Scene),
     Character(Character),
     Size(usize),
     Quiet,
@@ -118,75 +123,168 @@ impl Panel {
     }
     fn monitor(&mut self, c: &mut Canvas, mon: &Monitor) {
         let status = match mon.state {
-            Scene::Memory | Scene::Busy => 0xd0852c,
+            Load::Memory | Load::Cpu | Load::Gpu => 0xd0852c,
             _ => TEAL,
         };
         c.dot(32., 82., 4., status);
         c.text(45., 82., mon.status(), 14., FG, true);
         c.right(377., 82., "最近 60 秒", 12., MUTED, false);
         let sample = mon.data.back();
-        let labels = ["CPU", "内存", "磁盘读写", "网络下载"];
-        for (i, color) in [0x605cda, 0x078882, 0xbd6a20, 0x347cc6]
-            .into_iter()
-            .enumerate()
-        {
-            let t = 101. + i as f32 * 54.;
-            let active = i == mon.metric;
-            let rect = [22., t, 362., 49.];
-            c.rect(rect, 12., if active { 0xedeeff } else { WHITE });
+        let current = sample.and_then(|s| mon.gpu(s));
+        if !mon.temperatures.is_empty() {
+            let page = mon.temperature_page;
+            self.button(
+                c,
+                [198., 68., 89., 26.],
+                if page.is_some() {
+                    "返回详情"
+                } else {
+                    "设备温度"
+                },
+                Action::Temperatures(if page.is_some() { None } else { Some(0) }),
+                page.is_some(),
+            );
+        }
+        let rows = if current.is_some() { 6 } else { 4 };
+        let step = 216. / rows as f32;
+        let metrics = [
+            ("CPU", 0x605cda, Some(Kind::Cpu)),
+            ("内存", 0x078882, None),
+            ("磁盘读写", 0xbd6a20, Some(Kind::Disk)),
+            ("网络下载", 0x347cc6, None),
+            ("GPU", 0x9b4eae, Some(Kind::Gpu)),
+            ("专用显存", 0x347867, None),
+        ];
+        for (i, (label, color, kind)) in metrics.into_iter().take(rows).enumerate() {
+            let t = 101. + i as f32 * step;
+            let y = t + (step - 4.) * 0.5;
+            let active = mon.temperature_page.is_none() && i == mon.metric;
+            let r = [22., t, 362., step - 4.];
+            c.rect(r, 10., if active { 0xedeeff } else { WHITE });
             if active {
-                c.rect([22., t + 14., 3., 21.], 1.5, color);
+                c.rect([22., y - 9., 3., 18.], 1.5, color)
             }
-            self.hit(rect, Action::Metric(i));
-            c.text(36., t + 24., labels[i], 14., FG, true);
+            self.hit(r, Action::Metric(i));
+            c.text(35., y, label, 13.5, FG, true);
+            if let Some(temp) = kind.and_then(|k| mon.hottest(k)) {
+                let text = format!("{temp:.0}°C");
+                c.right(137., y, &text, 12., MUTED, true);
+                self.hit([92., t, 50., step - 4.], Action::Temperatures(Some(0)));
+            }
             let read = |s: &Sample| match i {
                 0 => Some(s.cpu as f64),
                 1 => Some(s.memory as f64),
                 2 => s.disk_ok.then_some(s.read + s.write),
-                _ => s.network_ok.then_some(s.download),
+                3 => s.network_ok.then_some(s.download),
+                4 => mon.gpu(s)?.usage.map(f64::from),
+                _ => mon.gpu(s)?.used.map(|b| b as f64),
             };
-            let max = if i < 2 {
+            let percent = matches!(i, 0 | 1 | 4);
+            let max = if percent {
                 100.
+            } else if i == 5
+                && let Some(cap) = current.and_then(|g| g.capacity)
+            {
+                cap as f64
             } else {
                 mon.data.iter().filter_map(read).fold(1024., f64::max) * 1.12
             };
-            let left = 106.;
-            let end = 269.;
-            c.stroke(&[(left, t + 38.), (end, t + 38.)], 0.9, LINE);
+            let (left, end) = (148., 271.);
+            let base = y + step * 0.25;
+            c.stroke(&[(left, base), (end, base)], 0.9, LINE);
             let mut path = Vec::new();
             for (j, s) in mon.data.iter().enumerate() {
                 if let Some(v) = read(s) {
                     let x = end - (mon.data.len() - j - 1) as f32 * (end - left) / 59.;
-                    let y = t + 37. - (v / max).clamp(0., 1.) as f32 * 27.;
-                    path.push((x, y));
-                    c.shade([x - 1.4, y, 2.8, t + 38. - y], 0., color, 18);
+                    let h = (v / max).clamp(0., 1.) as f32 * step * 0.50;
+                    path.push((x, base - h));
+                    c.shade([x - 1.05, base - h, 2.1, h], 0., color, 18);
                 } else {
-                    c.stroke(&path, 1.65, color);
+                    c.stroke(&path, 1.6, color);
                     path.clear()
                 }
             }
-            c.stroke(&path, 1.65, color);
+            c.stroke(&path, 1.6, color);
             if let Some(&(x, y)) = path.last() {
-                c.dot(x, y, 2.65, color)
+                c.dot(x, y, 2.4, color)
             }
             let value = sample
                 .and_then(read)
-                .map(|v| if i < 2 { format!("{v:.0}%") } else { speed(v) })
+                .map(|v| match i {
+                    2 | 3 => speed(v),
+                    5 => bytes(v as u64),
+                    4 => format!("{v:.1}%"),
+                    _ => format!("{v:.0}%"),
+                })
                 .unwrap_or_else(|| "—".into());
             c.right(
                 372.,
-                t + 24.,
+                y,
                 &value,
-                if i < 2 { 17. } else { 13. },
+                if percent { 16. } else { 13. },
                 color,
                 true,
             );
         }
         c.rect([22., 325., 362., 82.], 13., PALE);
+        if let Some(page) = mon.temperature_page {
+            let pages = mon.temperatures.len().div_ceil(3);
+            if pages > 1 {
+                self.button(
+                    c,
+                    [309., 347., 66., 36.],
+                    &format!("{}/{} ›", page + 1, pages),
+                    Action::Temperatures(Some((page + 1) % pages)),
+                    false,
+                );
+            }
+            let right = if pages > 1 { 295. } else { 370. };
+            let temps = mon.temperatures.iter().skip(page * 3).take(3);
+            let n = temps.len();
+            for (i, r) in temps.enumerate() {
+                let label = match r.kind {
+                    Kind::Gpu => "GPU",
+                    Kind::Cpu => "CPU",
+                    Kind::Disk => "磁盘",
+                };
+                let y = 366. + (i as f32 - (n as f32 - 1.) / 2.) * 23.;
+                c.text(36., y, label, 12., MUTED, true);
+                let detail = r.name.strip_prefix(label).unwrap_or(&r.name).trim();
+                let device = c.elide(detail, right - 142., 12.);
+                c.text(78., y, &device, 12., FG, false);
+                c.right(right, y, &format!("{:.0} °C", r.celsius), 13., ACCENT, true);
+            }
+            return;
+        }
         let Some(s) = sample else {
             c.center(203., 366., "等待首次采样…", 13., MUTED, false);
             return;
         };
+        if mon.metric >= 4
+            && let Some(g) = current
+        {
+            let many = s.gpus.len() > 1;
+            let name = c.elide(&g.name, if many { 232. } else { 330. }, 13.);
+            c.text(36., 347., &name, 13., FG, false);
+            if many {
+                let index = s.gpus.iter().position(|item| item.id == g.id).unwrap_or(0);
+                self.button(
+                    c,
+                    [275., 334., 99., 27.],
+                    &format!("切换 {}/{} ›", index + 1, s.gpus.len()),
+                    Action::NextGpu,
+                    false,
+                );
+            }
+            let rate = g.usage.map_or_else(|| "—".into(), |p| format!("{p:.1}%"));
+            let mut vram = g.used.map_or_else(|| "—".into(), bytes);
+            if let Some(n) = g.capacity {
+                vram.push_str(&format!(" / {}", bytes(n)))
+            }
+            c.text(36., 383., &format!("GPU  {rate}"), 13., 0x88459a, true);
+            c.right(370., 383., &format!("专用显存  {vram}"), 13., TEAL, true);
+            return;
+        }
         if mon.metric < 2 {
             let cpu = mon.metric == 0;
             let title = if cpu {
@@ -228,6 +326,50 @@ impl Panel {
     }
 
     fn looks(&mut self, c: &mut Canvas, art: &mut Portrait, m: &Model) {
+        if m.moves {
+            let who = m.settings.who;
+            c.text(26., 85., &format!("{}的动作", who.name()), 15., FG, true);
+            self.button(
+                c,
+                [282., 69., 99., 31.],
+                "返回形象",
+                Action::ShowMoves(false),
+                false,
+            );
+            for (i, &(scene, label)) in who.moves().iter().enumerate() {
+                let (x, y) = (23. + (i % 4) as f32 * 91., 107. + (i / 4) as f32 * 101.);
+                let area = [x, y, 86., 96.];
+                let active = m.playing == Some(scene);
+                c.rect(area, 12., if active { LILAC } else { PALE });
+                let pic = art.render(
+                    who,
+                    scene,
+                    (69. * self.scale).round() as u32,
+                    Pose {
+                        open: 1.,
+                        ..Default::default()
+                    },
+                );
+                c.image(x + 8.5, y + 3., &pic);
+                c.center(
+                    x + 43.,
+                    y + 81.,
+                    label,
+                    12.,
+                    if active { ACCENT } else { FG },
+                    active,
+                );
+                self.hit(area, Action::Play(scene));
+            }
+            return;
+        }
+        self.button(
+            c,
+            [282., 69., 99., 31.],
+            "动作预览",
+            Action::ShowMoves(true),
+            false,
+        );
         c.text(26., 85., "桌面伙伴", 15., FG, true);
         for (i, who) in [Character::Xingling, Character::Juzi]
             .into_iter()
@@ -289,7 +431,14 @@ impl Panel {
             FG,
             true,
         );
-        c.text(125., 387., "暂停跟随和负载提醒", 12., MUTED, false);
+        c.text(
+            125.,
+            387.,
+            "暂停跟随、闲时动作和负载提醒",
+            12.,
+            MUTED,
+            false,
+        );
         let on = m.settings.quiet;
         c.rect(
             [334., 375., 45., 24.],
@@ -515,6 +664,77 @@ pub fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{gpu::Gpu, idle::Act, sensors::Temperature};
+
+    #[test]
+    fn monitor_hides_missing_temperatures_and_moves_page_can_play_each_pose() {
+        let fonts = Fonts::load().unwrap();
+        let mut art = Portrait::load();
+        let mut model = Model::default();
+        let mut panel = Panel::default();
+        panel.paint(&fonts, &mut art, &model, 1.);
+        assert_eq!(panel.click(210, 81), None);
+        model.monitor.feed(Sample {
+            gpus: vec![
+                Gpu {
+                    id: 1,
+                    name: "A".into(),
+                    ..Default::default()
+                },
+                Gpu {
+                    id: 2,
+                    name: "B".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        model.monitor.set_temperatures(
+            (0..5)
+                .map(|i| Temperature {
+                    kind: Kind::Disk,
+                    name: format!("磁盘 {i}"),
+                    gpu_id: None,
+                    celsius: 41. + i as f32,
+                })
+                .collect(),
+        );
+        model.monitor.metric = 4;
+        panel.paint(&fonts, &mut art, &model, 1.);
+        assert_eq!(panel.click(210, 81), Some(Action::Temperatures(Some(0))));
+        assert_eq!(panel.click(188, 257), Some(Action::Metric(4)));
+        assert_eq!(panel.click(188, 300), Some(Action::Metric(5)));
+        assert_eq!(panel.click(310, 344), Some(Action::NextGpu));
+        model.monitor.temperature_page = Some(0);
+        let list = panel.paint(&fonts, &mut art, &model, 1.);
+        crate::test_image(&list, "temps");
+        assert_eq!(panel.click(331, 364), Some(Action::Temperatures(Some(1))));
+        model.monitor.set_temperatures(Vec::new());
+        panel.paint(&fonts, &mut art, &model, 1.);
+        assert_eq!(panel.click(210, 81), None);
+        model.tab = Tab::Looks;
+        model.moves = true;
+        for who in [Character::Xingling, Character::Juzi] {
+            model.settings.who = who;
+            model.playing = Some(Scene::Idle(Act::Sleep));
+            let moves = panel.paint(&fonts, &mut art, &model, 1.5);
+            crate::test_image(
+                &moves,
+                if who == Character::Juzi {
+                    "cat-moves"
+                } else {
+                    "moves"
+                },
+            );
+            for (i, &(scene, _)) in who.moves().iter().enumerate() {
+                let (x, y) = (65 + i % 4 * 91, 152 + i / 4 * 101);
+                assert_eq!(
+                    panel.click(x as i32 * 3 / 2, y as i32 * 3 / 2),
+                    Some(Action::Play(scene))
+                );
+            }
+        }
+    }
     #[test]
     fn render_tabs_and_dpi_hit_targets() {
         let fonts = Fonts::load().unwrap();
@@ -540,14 +760,50 @@ mod tests {
                     * 8e6,
                 read: (noise() * 0.24 + peak(13., 2.) + peak(17., 3.) + peak(40., 3.)) * 49e6,
                 write: 1000000.,
+                gpus: vec![
+                    Gpu {
+                        id: 7,
+                        name: "集成显卡".into(),
+                        usage: Some(5.),
+                        used: Some(360 << 20),
+                        capacity: Some(1 << 30),
+                    },
+                    Gpu {
+                        id: 9,
+                        name: "独立显卡".into(),
+                        usage: Some(
+                            (noise() * 13. + peak(14., 6.) * 49. + peak(44., 12.) * 65. + 14.)
+                                as f32,
+                        ),
+                        used: Some(
+                            ((3.5 + noise() * 0.28 + peak(41., 10.) * 1.8) * 1073741824.) as u64,
+                        ),
+                        capacity: Some(8 << 30),
+                    },
+                ],
                 top_cpu: vec![("studio.exe".into(), 6.2), ("editor.exe".into(), 4.1)],
                 ..Default::default()
             });
         }
+        model.monitor.set_temperatures(vec![
+            Temperature {
+                kind: Kind::Gpu,
+                name: "独立显卡".into(),
+                celsius: 62.,
+                gpu_id: Some(9),
+            },
+            Temperature {
+                kind: Kind::Disk,
+                name: "磁盘 0".into(),
+                celsius: 43.,
+                gpu_id: None,
+            },
+        ]);
+        model.monitor.metric = 4;
         let mut panel = Panel::default();
         for scale in [1., 1.5] {
             for (tab, name, action, point) in [
-                (Tab::Monitor, "monitor", Action::Metric(2), (200., 230.)),
+                (Tab::Monitor, "monitor", Action::Metric(2), (200., 190.)),
                 (
                     Tab::Looks,
                     "looks",
@@ -605,7 +861,7 @@ mod tests {
                     demo.image(33., 33., &frame);
                     let girl = art.render(
                         Character::Xingling,
-                        Scene::Normal,
+                        Scene::Idle(Act::Drink),
                         606,
                         Pose {
                             turn: -0.39,

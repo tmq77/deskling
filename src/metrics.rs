@@ -1,4 +1,5 @@
 //! Local, one-second Windows samples. Only the top three process names leave this thread.
+use crate::gpu::{Gpu, GpuSampler};
 use std::{
     collections::HashMap,
     ptr::{null, null_mut},
@@ -21,6 +22,7 @@ use windows_sys::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
+    pub gpus: Vec<Gpu>,
     pub cpu: f32,
     pub memory: f32,
     pub used: u64,
@@ -40,6 +42,7 @@ pub fn start() -> Receiver<Sample> {
     let (tx, rx) = sync_channel(1);
     thread::spawn(move || {
         let mut system = System::new();
+        let mut gpu = GpuSampler::new();
         let mut disk = Disk::open();
         let mut retry_disk = Instant::now();
         let mut previous = None;
@@ -55,15 +58,20 @@ pub fn start() -> Receiver<Sample> {
                 return;
             };
             let rates = disk.as_ref().and_then(Disk::sample);
+            // Prime GPU rate counters alongside the CPU and disk baselines.
+            let gpus = gpu.sample();
             if rates.is_none() && retry_disk.elapsed() >= Duration::from_secs(30) {
                 disk = Disk::open();
                 retry_disk = Instant::now();
             }
             // The first reading primes all counters. Never display lifetime totals as rates.
             if let Some(last) = previous.as_ref() {
-                let Some(sample) = now.sample(last, &system, rates) else {
-                    return;
+                let Some(mut sample) = now.sample(last, &system, rates) else {
+                    previous = Some(now);
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
                 };
+                sample.gpus = gpus;
                 // A dialog may suspend painting. Keep sampling without building a backlog.
                 if let Err(TrySendError::Disconnected(_)) = tx.try_send(sample) {
                     return;
@@ -140,6 +148,7 @@ impl Snapshot {
         cpu.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
         memory.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
         Some(Sample {
+            gpus: Vec::new(),
             cpu: (100.0 * ticks.saturating_sub(idle) as f64 / ticks as f64) as f32,
             memory: (100.0 * used as f64 / total as f64) as f32,
             used,
@@ -325,6 +334,11 @@ mod tests {
         assert!((0.0..=100.0).contains(&sample.cpu));
         assert!((0.0..=100.0).contains(&sample.memory));
         assert!(sample.total > 0 && sample.used <= sample.total);
+        for gpu in &sample.gpus {
+            assert!(gpu.usage.is_some() || gpu.used.is_some());
+            assert!(gpu.usage.is_none_or(|v| (0.0..=100.0).contains(&v)));
+            assert_ne!(gpu.capacity, Some(0));
+        }
         assert!(sample.top_cpu.len() <= 3 && sample.top_memory.len() <= 3);
         assert!(
             sample

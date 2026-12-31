@@ -2,12 +2,15 @@
 
 mod app;
 mod clean;
+mod gpu;
 mod host;
+mod idle;
 mod metrics;
 mod motion;
 mod paint;
 mod panel;
 mod portrait;
+mod sensors;
 mod state;
 
 #[cfg(test)]

@@ -172,6 +172,9 @@ pub struct Pose {
     pub open: f32,
     pub breath: f32,
     pub swing: f32,
+    pub tilt: f32,
+    pub wink: f32,
+    pub time: f32,
 }
 #[derive(Default)]
 pub struct Motion {
@@ -232,6 +235,8 @@ impl Motion {
             open,
             breath: 0.5 - 0.5 * (1.64 * t + 0.4 * (0.67 * t).sin()).cos(),
             swing: self.tails.pos.clamp(-1., 1.),
+            time: t,
+            ..Default::default()
         }
     }
 }

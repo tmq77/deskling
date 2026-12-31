@@ -1,11 +1,13 @@
 use crate::{
     host::{self, Event, Host},
+    idle::{Act, Idle},
     metrics,
     motion::{Motion, Pose},
     paint::{ACCENT, Canvas, Fonts, WHITE},
     panel::{self, Action, Panel},
     portrait::{Character, Portrait, Scene},
-    state::{Model, SIZES, Settings, Tab},
+    sensors,
+    state::{Load, Model, SIZES, Settings, Tab},
 };
 use std::{
     sync::mpsc::{Receiver, TryRecvError},
@@ -23,6 +25,59 @@ pub fn run() -> Result<(), String> {
 }
 
 type Point = (i32, i32);
+
+fn activity(load: Load, act: Act, seconds: f32) -> Scene {
+    if act != Act::Calm
+        && (!matches!(act, Act::Look | Act::Tilt | Act::Wink)
+            || seconds >= 30.
+            || matches!(load, Load::Normal | Load::Low))
+    {
+        return Scene::Idle(act);
+    }
+    if seconds >= 30. {
+        return Scene::Normal;
+    }
+    match load {
+        Load::Cpu => Scene::Busy,
+        Load::Memory => Scene::Memory,
+        Load::Gpu => Scene::Gaming,
+        Load::Low | Load::Normal => Scene::Normal,
+    }
+}
+
+// Interpolate premultiplied pixels, including alpha. Retain an extra frame
+// only during the short transition between two different illustrations.
+#[derive(Default)]
+struct Transition {
+    last: Option<Pixmap>,
+    from: Option<Pixmap>,
+    start: f32,
+}
+impl Transition {
+    fn active(&self, t: f32) -> bool {
+        self.from.is_some() && t - self.start < 0.18
+    }
+    fn frame(&mut self, mut next: Pixmap, t: f32, changed: bool) -> &Pixmap {
+        if changed {
+            self.from = self.last.take();
+            self.start = t;
+        }
+        if self.active(t)
+            && let Some(src) = &self.from
+            && src.width() == next.width()
+        {
+            let k = ((t - self.start) / 0.18).clamp(0., 1.);
+            let f = (k * k * (3. - 2. * k) * 255.) as u16;
+            for (a, &b) in next.data_mut().iter_mut().zip(src.data()) {
+                *a = ((*a as u16 * f + b as u16 * (255 - f) + 127) / 255) as u8;
+            }
+        } else {
+            self.from = None
+        }
+        self.last.insert(next)
+    }
+}
+
 struct Drag {
     start: Point,
     origin: Point,
@@ -45,6 +100,11 @@ struct App {
     model: Model,
     panel: Panel,
     feed: Receiver<metrics::Sample>,
+    sensors: Receiver<Vec<sensors::Temperature>>,
+    sensor_time: f32,
+    idle: Idle,
+    preview_until: f32,
+    transition: Transition,
     start: Instant,
     last_frame: f32,
     last_move: f32,
@@ -100,6 +160,11 @@ impl App {
             motion: Motion::default(),
             panel: Panel::default(),
             feed: metrics::start(),
+            sensors: sensors::start(),
+            sensor_time: 0.,
+            idle: Idle::default(),
+            preview_until: 0.,
+            transition: Transition::default(),
             start: Instant::now(),
             last_frame: -1.,
             last_move: 0.,
@@ -124,6 +189,8 @@ impl App {
             self.dirty = true
         } else {
             host.hide_panel();
+            self.model.moves = false;
+            self.model.playing = None;
             self.panel_img = None
         }
     }
@@ -132,10 +199,29 @@ impl App {
         let s = &mut self.model.settings;
         let clean = &mut self.model.clean;
         match action {
-            Action::Tab(tab) => self.model.tab = tab,
+            Action::Tab(tab) => {
+                self.model.tab = tab;
+                self.model.moves = false;
+                self.model.playing = None;
+            }
             Action::Close => self.toggle(host),
-            Action::Metric(i) => self.model.monitor.metric = i,
+            Action::Metric(i) => {
+                self.model.monitor.temperature_page = None;
+                self.model.monitor.metric = i;
+            }
+            Action::Temperatures(page) => self.model.monitor.temperature_page = page,
+            Action::NextGpu => self.model.monitor.next_adapter(),
+            Action::ShowMoves(show) => {
+                self.model.moves = show;
+                self.model.playing = None;
+            }
+            Action::Play(scene) => {
+                self.model.playing = Some(scene);
+                self.preview_until = t + 5.;
+            }
             Action::Character(who) => {
+                self.model.playing = None;
+                self.transition = Transition::default();
                 s.who = who;
                 self.refresh_pet = true;
                 self.save();
@@ -268,6 +354,17 @@ impl App {
     }
 
     fn poll(&mut self, t: f32) {
+        if let Ok(temps) = self.sensors.try_recv() {
+            self.sensor_time = t;
+            self.model.monitor.set_temperatures(temps);
+            self.dirty |= self.model.tab == Tab::Monitor;
+        } else if t - self.sensor_time > 18. && !self.model.monitor.temperatures.is_empty() {
+            self.model.monitor.set_temperatures(Vec::new());
+            self.dirty |= self.model.tab == Tab::Monitor;
+        }
+        if t >= self.preview_until && self.model.playing.take().is_some() {
+            self.dirty = true;
+        }
         if !self.model.monitor.discontinued {
             match self.feed.try_recv() {
                 Ok(s) => {
@@ -295,15 +392,18 @@ impl App {
         }
     }
 
-    fn scene(&self, t: f32) -> Scene {
-        if self.model.clean.busy() {
+    fn scene(&mut self, t: f32) -> Scene {
+        let act = self.idle.update(t);
+        if let Some(scene) = self.model.playing {
+            scene
+        } else if self.model.clean.busy() {
             Scene::Sweep
         } else if t < self.success_until {
             Scene::Happy
         } else if self.model.settings.quiet {
             Scene::Normal
         } else {
-            self.model.monitor.state
+            activity(self.model.monitor.state, act, self.idle.seconds())
         }
     }
 
@@ -356,22 +456,26 @@ impl App {
         let who = self.model.settings.who;
         let tracking = !self.model.settings.quiet && t - self.last_move < 0.75;
         let pose = self.pose((x, y), t, side, scene);
-        let interval = if tracking || (pose.open > 0. && pose.open < 1.) {
-            0.025
-        } else if scene == Scene::Rest {
-            0.15
-        } else {
-            0.081
-        };
-        if self.refresh_pet
-            || self.last_scene != scene
-            || (who == Character::Xingling && t - self.last_frame >= interval)
-        {
+        let interval =
+            if self.transition.active(t) || tracking || (pose.open > 0. && pose.open < 1.) {
+                0.025
+            } else if scene == Scene::Idle(Act::Sleep) {
+                0.12
+            } else if matches!(scene, Scene::Normal | Scene::Idle(Act::Chin)) {
+                0.081
+            } else {
+                0.045
+            };
+        if self.refresh_pet || self.last_scene != scene || t - self.last_frame >= interval {
             let mut image = self.portrait.render(who, scene, side as u32, pose);
-            if who == Character::Xingling {
+            if scene == Scene::Idle(Act::Sleep) {
+                self.sleeping(&mut image, t, who);
+            } else if self.model.playing.is_none() {
                 self.badge(&mut image, scene, scale)
             }
-            host.pet(x - side / 2, y - side, &image);
+            let changed = scene != self.last_scene;
+            let frame = self.transition.frame(image, t, changed);
+            host.pet(x - side / 2, y - side, frame);
             self.refresh_pet = false;
             self.last_frame = t;
             self.last_scene = scene;
@@ -415,17 +519,66 @@ impl App {
             )
         };
         let mut p = self.motion.tick(t, target);
-        if scene == Scene::Rest && t - self.last_move > 8. {
-            p.open = 0.;
-            p.nod = -0.56
+        if let Scene::Idle(act) = scene {
+            let phase = self.idle.phase();
+            let pulse = (std::f32::consts::PI * phase).sin().powi(2);
+            match act {
+                Act::Look => {
+                    let yaw = (std::f32::consts::TAU * phase).sin();
+                    p.turn += yaw * 0.54;
+                    p.eye_x += yaw * 0.87;
+                    p.nod += pulse * 0.18;
+                }
+                Act::Tilt => {
+                    p.tilt = pulse * 0.124;
+                    p.eye_y += pulse * 0.3;
+                }
+                Act::Wink => {
+                    p.wink = (pulse * 1.7).min(1.);
+                    p.open = 1.;
+                    p.tilt = -0.062 * pulse;
+                }
+                _ => {}
+            }
         }
         if scene == Scene::Happy {
             p.nod += (12. * t).sin() * 0.19;
         }
         p
     }
+    fn sleeping(&self, pet: &mut Pixmap, t: f32, who: Character) {
+        let size = pet.width() as f32;
+        for n in 0..3 {
+            let phase = (t * 0.36 + n as f32 / 3.).fract();
+            let k = (std::f32::consts::PI * phase).sin();
+            let px = (size * (0.06 + 0.045 * phase)).round().max(10.);
+            let mut z = Canvas::new(&self.fonts, 1., px, px);
+            z.center(px * 0.5, px * 0.52, "Z", px * 0.78, 0x344176, true);
+            z.center(px * 0.46, px * 0.46, "Z", px * 0.78, 0xf0f6ff, true);
+            let x = size * (0.63 + 0.16 * phase + 0.024 * (t * 2. + phase * 5.).sin());
+            let y = size
+                * ((if who == Character::Xingling {
+                    0.37
+                } else {
+                    0.24
+                }) - 0.225 * phase);
+            let paint = tiny_skia::PixmapPaint {
+                opacity: k,
+                ..Default::default()
+            };
+            pet.draw_pixmap(
+                x as i32,
+                y as i32,
+                z.img.as_ref(),
+                &paint,
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
     fn badge(&self, pet: &mut Pixmap, scene: Scene, scale: f32) {
         let text = match scene {
+            Scene::Gaming => "GPU 繁忙",
             Scene::Busy => "CPU 繁忙",
             Scene::Memory => "内存偏高",
             Scene::Sweep => "整理中",
@@ -457,6 +610,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn system_load_and_session_idle_are_independent() {
+        assert_eq!(activity(Load::Low, Act::Calm, 0.), Scene::Normal);
+        assert_eq!(activity(Load::Gpu, Act::Calm, 0.), Scene::Gaming);
+        assert_eq!(activity(Load::Cpu, Act::Look, 8.), Scene::Busy);
+        assert_eq!(activity(Load::Memory, Act::Calm, 1.), Scene::Memory);
+        assert_eq!(activity(Load::Gpu, Act::Calm, 30.), Scene::Normal);
+        for load in [Load::Low, Load::Cpu, Load::Gpu, Load::Memory] {
+            for (seconds, act) in [(132., Act::Drink), (601., Act::Sleep), (0., Act::Wake)] {
+                assert_eq!(activity(load, act, seconds), Scene::Idle(act));
+            }
+        }
+    }
+    #[test]
+    fn animated_transition_preserves_alpha_and_finishes_on_target() {
+        let mut transition = Transition::default();
+        let mut opaque = Pixmap::new(1, 1).unwrap();
+        opaque.fill(tiny_skia::Color::WHITE);
+        let blank = Pixmap::new(1, 1).unwrap();
+        transition.frame(opaque, 0., false);
+        assert_eq!(transition.frame(blank.clone(), 1., true).data(), &[255; 4]);
+        let half = transition.frame(blank.clone(), 1.09, false).data();
+        assert!((127..=128).contains(&half[3]));
+        assert_eq!(half, &[half[3]; 4]);
+        assert_eq!(transition.frame(blank, 1.19, false).data(), &[0; 4]);
+        assert!(!transition.active(1.2));
+    }
     #[test]
     fn drag_and_display_bounds() {
         let mut d = Drag {

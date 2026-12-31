@@ -1,4 +1,8 @@
-use crate::motion::{Pose, Rig};
+mod actions;
+use crate::{
+    idle::Act,
+    motion::{Pose, Rig},
+};
 use image::{RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 use tiny_skia::Pixmap;
@@ -29,7 +33,8 @@ pub enum Scene {
     Normal,
     Busy,
     Memory,
-    Rest,
+    Gaming,
+    Idle(Act),
     Sweep,
     Happy,
 }
@@ -48,9 +53,8 @@ fn texture(data: &[u8]) -> RgbaImage {
 
 pub struct Portrait {
     atlas: RgbaImage,
-    cat: RgbaImage,
+    actions: actions::Library,
     rig: Rig,
-    cache: Option<(Scene, u32, Pixmap)>,
 }
 impl Portrait {
     pub fn load() -> Self {
@@ -60,38 +64,26 @@ impl Portrait {
             // Filter once in premultiplied space so fine lashes and loose strands
             // do not shimmer when projected down to desktop scale.
             atlas: imageops::resize(&raw, 627, 627, imageops::FilterType::Triangle),
-            cat: texture(include_bytes!("../assets/juzi.png")),
+            actions: actions::Library::load(),
             rig: Rig::load(),
-            cache: None,
         }
     }
     pub fn render(&mut self, who: Character, scene: Scene, side: u32, p: Pose) -> Pixmap {
-        match who {
-            Character::Juzi => {
-                if let Some((s, n, image)) = &self.cache
-                    && *s == scene
-                    && *n == side
-                {
-                    return image.clone();
-                }
-                let n = scene as u32;
-                let tile = imageops::crop_imm(&self.cat, (n % 3) * 512, (n / 3) * 512, 512, 512);
-                let scaled = imageops::resize(&*tile, side, side, imageops::FilterType::Triangle);
-                let pix = Pixmap::from_vec(
-                    scaled.into_raw(),
-                    tiny_skia::IntSize::from_wh(side, side).unwrap(),
-                )
-                .unwrap();
-                self.cache = Some((scene, side, pix.clone()));
-                pix
-            }
-            Character::Xingling => self.girl(side, p),
+        match (who, scene) {
+            (
+                Character::Xingling,
+                Scene::Normal
+                | Scene::Sweep
+                | Scene::Happy
+                | Scene::Idle(Act::Calm | Act::Look | Act::Wink | Act::Tilt),
+            ) => self.girl(side, p),
+            _ => self.actions.render(who, scene, side, p),
         }
     }
     fn girl(&mut self, size: u32, p: Pose) -> Pixmap {
         self.rig.update(&p);
         let rig = &self.rig;
-        let mut frame = Frame::new(size, &self.atlas);
+        let mut frame = Frame::new(size, &self.atlas, 0.5);
         // Refit the original deformation fields to the new, longer silhouette.
         // Each tail starts underneath its ribbon and lags behind at the tip.
         for i in 0..2 {
@@ -108,10 +100,14 @@ impl Portrait {
                 let b = (sy / 560.).clamp(0., 1.);
                 let (anchor_x, anchor_y) = rig.face(0.5 + dir * 0.324, 0.225);
                 (
-                    430. + dir * (104. + sx * 0.354 + sy * 0.093)
+                    430. + 176. * p.tilt
+                        + dir * (104. + sx * 0.354 + sy * 0.093)
                         + anchor_x * 0.53
                         + (dx - anchor_x) * b * 0.67,
-                    93. + sy * 0.99 + anchor_y * 0.52 + (dy - anchor_y) * b * 0.75,
+                    93. + dir * 104. * p.tilt
+                        + sy * 0.99
+                        + anchor_y * 0.52
+                        + (dy - anchor_y) * b * 0.75,
                 )
             });
         }
@@ -140,8 +136,8 @@ impl Portrait {
             let (_, center) = rig.face(0.5, v);
             let (gx, gy) = eye_deform(x, y, p);
             (
-                430. + (x - 319. + gx) * 0.544 + dx * 0.57,
-                14. + (y + gy) * 0.544 + dy * 0.30 + center * 0.21,
+                430. + (x - 319. + gx) * 0.544 + dx * 0.57 - (y - 475.) * 0.544 * p.tilt,
+                14. + (y + gy) * 0.544 + dy * 0.30 + center * 0.21 + (x - 319.) * 0.544 * p.tilt,
             )
         });
         frame.finish()
@@ -150,6 +146,11 @@ impl Portrait {
 
 fn eye_deform(x: f32, y: f32, p: Pose) -> (f32, f32) {
     let (cx, dir) = if x < 320. { (233., -1.) } else { (406., 1.) };
+    let open = if x < 320. {
+        p.open * (1. - p.wink)
+    } else {
+        p.open
+    };
     let k = (x - cx) * dir / 58.;
     let fade = |n: f32| {
         let a = n.clamp(0., 1.);
@@ -161,7 +162,7 @@ fn eye_deform(x: f32, y: f32, p: Pose) -> (f32, f32) {
     let iris = fade((1. - k.abs()) * 1.7)
         * fade((y - top + 2.) / 14.)
         * fade((bottom + 2. - y) / 13.)
-        * p.open;
+        * open;
     let shut = 365. - 12. * k * k - 6. * k;
     let lid = if y < top {
         (shut - top) * fade((y - 282.) / (top - 282.))
@@ -172,7 +173,7 @@ fn eye_deform(x: f32, y: f32, p: Pose) -> (f32, f32) {
     };
     (
         p.eye_x * 10.5 * iris,
-        -p.eye_y * 5. * iris + lid * weight * (1. - p.open),
+        -p.eye_y * 5. * iris + lid * weight * (1. - open),
     )
 }
 
@@ -187,16 +188,18 @@ struct Frame<'a> {
     tex: &'a RgbaImage,
     side: usize,
     supersample: bool,
+    uv_scale: f32,
     pixels: Vec<u8>,
 }
 impl<'a> Frame<'a> {
-    fn new(n: u32, tex: &'a RgbaImage) -> Self {
+    fn new(n: u32, tex: &'a RgbaImage, uv_scale: f32) -> Self {
         let supersample = n < 308;
         let side = n as usize * if supersample { 2 } else { 1 };
         Self {
             tex,
             side,
             supersample,
+            uv_scale,
             pixels: vec![0; side * side * 4],
         }
     }
@@ -221,8 +224,8 @@ impl<'a> Frame<'a> {
                 let vert = Vertex {
                     x: x * scale - 0.5,
                     y: y * scale - 0.5,
-                    u: u * 0.5 - 0.25,
-                    v: v * 0.5 - 0.25,
+                    u: (u + 0.5) * self.uv_scale - 0.5,
+                    v: (v + 0.5) * self.uv_scale - 0.5,
                 };
                 if i > 0 && j > 0 {
                     self.triangle(prev, row[i], row[i - 1]);
@@ -313,6 +316,56 @@ impl<'a> Frame<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn action_frames_move_without_losing_the_transparent_margin() {
+        let mut art = Portrait::load();
+        for who in [Character::Xingling, Character::Juzi] {
+            let mut grid = std::env::var_os("DESKLING_PREVIEW_DIR")
+                .map(|_| Pixmap::new(4 * 144, who.moves().len() as u32 * 144).unwrap());
+            for (row, &(scene, name)) in who.moves().iter().enumerate() {
+                let mut previous = None;
+                for i in 0..4 {
+                    let time = 1. + 0.05 * i as f32;
+                    let p = Pose {
+                        time,
+                        breath: (time * 1.6).sin(),
+                        open: 1.,
+                        ..Default::default()
+                    };
+                    let img = art.render(who, scene, 144, p);
+                    assert_eq!(img.data()[3], 0, "{who:?} {name}");
+                    assert!(
+                        img.pixels().iter().filter(|p| p.alpha() > 128).count() > 1800,
+                        "{who:?} {name}"
+                    );
+                    if let Some(prev) = previous {
+                        assert!(img.data() != prev, "static {who:?} {name}");
+                    }
+                    if let Some(grid) = &mut grid {
+                        grid.draw_pixmap(
+                            i * 144,
+                            row as i32 * 144,
+                            img.as_ref(),
+                            &Default::default(),
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                    }
+                    previous = Some(img.data().to_owned());
+                }
+            }
+            if let Some(grid) = grid {
+                crate::test_image(
+                    &grid,
+                    if who == Character::Juzi {
+                        "cat-frames"
+                    } else {
+                        "girl-frames"
+                    },
+                );
+            }
+        }
+    }
+    #[test]
     fn portraits_are_transparent_and_animated() {
         let mut art = Portrait::load();
         let mut prev = None;
@@ -331,6 +384,7 @@ mod tests {
                 open: o,
                 breath: y.max(0.),
                 swing: x * 0.5,
+                ..Default::default()
             };
             let img = art.render(Character::Xingling, Scene::Normal, 480, p);
             assert_eq!(img.data()[3], 0);
@@ -351,7 +405,7 @@ mod tests {
             Scene::Normal,
             Scene::Busy,
             Scene::Memory,
-            Scene::Rest,
+            Scene::Idle(Act::Sleep),
             Scene::Sweep,
             Scene::Happy,
         ] {
